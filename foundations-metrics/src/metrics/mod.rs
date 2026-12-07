@@ -41,10 +41,12 @@ mod gauge;
 mod histogram;
 mod low_cardinality;
 mod native_histogram;
+mod read_mostly_family;
 mod tls_counter;
 mod tls_histogram;
 
 pub use counter::{Counter, CounterAtomic};
+pub use equivalent::Equivalent;
 pub use exemplar::WithExemplar;
 pub use family::{Family, FamilyMetricGuard, MetricConstructor};
 pub use gauge::{Gauge, GaugeAtomic, GaugeGuard, RangeGauge};
@@ -53,6 +55,7 @@ pub use histogram::{
 };
 pub use low_cardinality::{LowCardinalityFamily, LowCardinalityLabel};
 pub use native_histogram::{NativeHistogram, NativeHistogramBuilder, NativeTimeHistogram};
+pub use read_mostly_family::{ReadMostlyFamily, ReadMostlyFamilyGuard};
 pub use tls_counter::ThreadLocalCounter;
 pub use tls_histogram::ThreadLocalHistogram;
 

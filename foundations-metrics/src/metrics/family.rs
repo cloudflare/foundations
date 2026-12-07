@@ -1,14 +1,16 @@
-use std::collections::HashMap;
 use std::fmt;
-use std::hash::Hash;
+use std::hash::{BuildHasher, Hash, RandomState};
 use std::ops::Deref;
 use std::sync::Arc;
 
+use equivalent::Equivalent;
+use indexmap::IndexMap;
 use parking_lot::{MappedRwLockReadGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use serde::Serialize;
 
 use crate::diagnostics::report_collect_error;
-use crate::{MetricFamily, labels::to_label_pairs, value::EncodeMetricValue};
+use crate::labels::{LabelError, to_label_pairs};
+use crate::{MetricFamily, value::EncodeMetricValue};
 
 // Adapted from prometools' `serde::Family`
 // (https://github.com/nox/prometools, licensed MIT OR Apache-2.0).
@@ -45,7 +47,7 @@ use crate::{MetricFamily, labels::to_label_pairs, value::EncodeMetricValue};
 /// assert_eq!(requests.get_or_create(&success).get(), 0);
 /// ```
 pub struct Family<S, M, C = fn() -> M> {
-    metrics: Arc<RwLock<HashMap<S, M>>>,
+    metrics: Arc<RwLock<IndexMap<S, M, RandomState>>>,
     constructor: C,
 }
 
@@ -117,7 +119,7 @@ impl<S, M, C> Family<S, M, C> {
     /// ```
     pub fn new_with_constructor(constructor: C) -> Self {
         Self {
-            metrics: Arc::new(RwLock::new(HashMap::new())),
+            metrics: Arc::new(RwLock::new(IndexMap::with_hasher(RandomState::new()))),
             constructor,
         }
     }
@@ -134,7 +136,7 @@ where
 
 impl<S, M, C> Family<S, M, C>
 where
-    S: Clone + Eq + Hash,
+    S: Eq + Hash,
     C: MetricConstructor<M>,
 {
     /// Returns the metric for `label_set`, creating it when absent.
@@ -142,7 +144,35 @@ where
     /// The returned guard keeps the family read-locked. Holding it while
     /// accessing another label set in the same family can deadlock if that
     /// second label set needs to be created.
-    pub fn get_or_create(&self, label_set: &S) -> FamilyMetricGuard<'_, M> {
+    pub fn get_or_create(&self, label_set: &S) -> FamilyMetricGuard<'_, M>
+    where
+        S: Clone,
+    {
+        self.get_or_create_with(label_set, || label_set.clone())
+    }
+
+    /// Returns the metric for `label_set`, creating it with `to_owned()` when
+    /// absent.
+    ///
+    /// When the entry already exists, `label_set` is looked up without cloning
+    /// or calling `to_owned`.
+    ///
+    /// The returned guard keeps the family read-locked. Holding it while
+    /// accessing another label set in the same family can deadlock if that
+    /// second label set needs to be created.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `to_owned()` produces a key that is not [`Equivalent`] to
+    /// `label_set`, or if its [`Hash`] disagrees with [`Equivalent`].
+    pub fn get_or_create_with<Q>(
+        &self,
+        label_set: &Q,
+        to_owned: impl FnOnce() -> S,
+    ) -> FamilyMetricGuard<'_, M>
+    where
+        Q: Hash + Equivalent<S> + ?Sized,
+    {
         if let Ok(metric) =
             RwLockReadGuard::try_map(self.metrics.read(), |metrics| metrics.get(label_set))
         {
@@ -150,15 +180,29 @@ where
         }
 
         let mut metrics = self.metrics.write();
-        metrics
-            .entry(label_set.clone())
-            .or_insert_with(|| self.constructor.new_metric());
+        if !metrics.contains_key(label_set) {
+            let owned = to_owned();
+            assert!(
+                label_set.equivalent(&owned),
+                "get_or_create_with: to_owned() must produce a key equivalent to label_set"
+            );
+            assert_eq!(
+                metrics.hasher().hash_one(label_set),
+                metrics.hasher().hash_one(&owned),
+                "get_or_create_with: key Hash must match Equivalent"
+            );
+            assert!(
+                !metrics.contains_key(&owned),
+                "get_or_create_with: key Equivalent must be consistent with Eq"
+            );
+            metrics.insert(owned, self.constructor.new_metric());
+        }
 
         let metrics = RwLockWriteGuard::downgrade(metrics);
         FamilyMetricGuard::new(RwLockReadGuard::map(metrics, |metrics| {
             metrics
                 .get(label_set)
-                .expect("metric exists after it was inserted")
+                .expect("metric exists after it was inserted (key Hash must match Equivalent)")
         }))
     }
 
@@ -193,14 +237,33 @@ where
     /// ```
     pub fn get_or_create_owned(&self, label_set: &S) -> M
     where
+        S: Clone,
         M: Clone,
     {
         M::clone(&self.get_or_create(label_set))
     }
 
+    /// Returns an owned handle to the metric for `label_set`, creating it with
+    /// `to_owned()` when absent.
+    ///
+    /// Like [`get_or_create_owned`](Self::get_or_create_owned), the returned
+    /// handle does not hold the family read lock.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `to_owned()` produces a key that is not [`Equivalent`] to
+    /// `label_set`, or if its [`Hash`] disagrees with [`Equivalent`].
+    pub fn get_or_create_owned_with<Q>(&self, label_set: &Q, to_owned: impl FnOnce() -> S) -> M
+    where
+        Q: Hash + Equivalent<S> + ?Sized,
+        M: Clone,
+    {
+        M::clone(&self.get_or_create_with(label_set, to_owned))
+    }
+
     /// Removes a label set, returning whether it was present.
     pub fn remove(&self, label_set: &S) -> bool {
-        self.metrics.write().remove(label_set).is_some()
+        self.metrics.write().swap_remove(label_set).is_some()
     }
 
     /// Removes every label set from this family.
@@ -234,6 +297,108 @@ where
     }
 }
 
+pub(super) struct FamilyEncodeErrors {
+    first_label_error: Option<LabelError>,
+    label_error_count: usize,
+    first_metadata_error: Option<Option<String>>,
+    metadata_error_count: usize,
+}
+
+impl FamilyEncodeErrors {
+    pub(super) fn report(self) {
+        if let Some(error) = self.first_label_error {
+            report_collect_error(format_args!(
+                "non-fatal error while collecting metrics: skipped {} label set(s); first serialization error: {error}",
+                self.label_error_count
+            ));
+        }
+
+        if let Some(name) = self.first_metadata_error {
+            report_collect_error(format_args!(
+                "non-fatal error while collecting metrics: skipped {} metric group(s) with inconsistent metadata; first relative name: {name:?}",
+                self.metadata_error_count
+            ));
+        }
+    }
+}
+
+pub(super) fn encode_family_entries<'a, S: Serialize + 'a, M: EncodeMetricValue + 'a>(
+    metric_count: usize,
+    entries: impl Iterator<Item = (&'a S, &'a M)>,
+) -> (Vec<MetricFamily>, FamilyEncodeErrors) {
+    let mut grouped: Vec<MetricFamily> = Vec::new();
+    let mut first_label_error = None;
+    let mut label_error_count = 0;
+    let mut first_metadata_error = None;
+    let mut metadata_error_count = 0;
+
+    for (label_set, metric) in entries {
+        let mut labels = match to_label_pairs(label_set) {
+            Ok(labels) => labels,
+            Err(error) => {
+                label_error_count += 1;
+                first_label_error.get_or_insert(error);
+                continue;
+            }
+        };
+
+        let encoded = metric.encode_metric_value();
+        let mut remaining_rows: usize = encoded
+            .iter()
+            .filter(|family| !family.metric.is_empty())
+            .map(|family| family.metric.len())
+            .sum();
+
+        for mut family in encoded {
+            if family.metric.is_empty() {
+                continue;
+            }
+
+            for row in &mut family.metric {
+                remaining_rows -= 1;
+
+                // Prepend so family labels stay before any metric-specific
+                // labels (e.g. a histogram's `le`). Move into the final
+                // consumer; clone for the rest.
+                if remaining_rows == 0 {
+                    row.label.splice(0..0, labels.drain(..));
+                } else {
+                    row.label.splice(0..0, labels.iter().cloned());
+                }
+            }
+
+            if let Some(existing) = grouped
+                .iter_mut()
+                .find(|existing| existing.name == family.name)
+            {
+                if existing.help != family.help
+                    || existing.r#type != family.r#type
+                    || existing.unit != family.unit
+                {
+                    metadata_error_count += 1;
+                    first_metadata_error.get_or_insert_with(|| family.name.clone());
+                    continue;
+                }
+
+                existing.metric.append(&mut family.metric);
+            } else {
+                family
+                    .metric
+                    .reserve(metric_count.saturating_sub(family.metric.len()));
+                grouped.push(family);
+            }
+        }
+    }
+
+    let errors = FamilyEncodeErrors {
+        first_label_error,
+        label_error_count,
+        first_metadata_error,
+        metadata_error_count,
+    };
+    (grouped, errors)
+}
+
 impl<S, M, C> EncodeMetricValue for Family<S, M, C>
 where
     S: Serialize + Send + Sync + 'static,
@@ -244,91 +409,17 @@ where
         let metrics = self.metrics.read();
         // Each label set contributes one row per group, so a freshly created
         // group will grow to roughly this many rows.
-        let metric_count = metrics.len();
-        let mut grouped: Vec<MetricFamily> = Vec::new();
-        let mut first_label_error = None;
-        let mut label_error_count = 0;
-        let mut first_metadata_error = None;
-        let mut metadata_error_count = 0;
-
-        for (label_set, metric) in metrics.iter() {
-            let mut labels = match to_label_pairs(label_set) {
-                Ok(labels) => labels,
-                Err(error) => {
-                    label_error_count += 1;
-                    first_label_error.get_or_insert(error);
-                    continue;
-                }
-            };
-
-            let encoded = metric.encode_metric_value();
-            let mut remaining_rows: usize = encoded
-                .iter()
-                .filter(|family| !family.metric.is_empty())
-                .map(|family| family.metric.len())
-                .sum();
-
-            for mut family in encoded {
-                if family.metric.is_empty() {
-                    continue;
-                }
-
-                for row in &mut family.metric {
-                    remaining_rows -= 1;
-
-                    // Prepend so family labels stay before any metric-specific
-                    // labels (e.g. a histogram's `le`). Move into the final
-                    // consumer; clone for the rest.
-                    if remaining_rows == 0 {
-                        row.label.splice(0..0, labels.drain(..));
-                    } else {
-                        row.label.splice(0..0, labels.iter().cloned());
-                    }
-                }
-
-                if let Some(existing) = grouped
-                    .iter_mut()
-                    .find(|existing| existing.name == family.name)
-                {
-                    if existing.help != family.help
-                        || existing.r#type != family.r#type
-                        || existing.unit != family.unit
-                    {
-                        metadata_error_count += 1;
-                        first_metadata_error.get_or_insert_with(|| family.name.clone());
-                        continue;
-                    }
-
-                    existing.metric.append(&mut family.metric);
-                } else {
-                    family
-                        .metric
-                        .reserve(metric_count.saturating_sub(family.metric.len()));
-                    grouped.push(family);
-                }
-            }
-        }
-
+        let (grouped, errors) = encode_family_entries(metrics.len(), metrics.iter());
         drop(metrics);
-
-        if let Some(error) = first_label_error {
-            report_collect_error(format_args!(
-                "non-fatal error while collecting metrics: skipped {label_error_count} label set(s); first serialization error: {error}"
-            ));
-        }
-
-        if let Some(name) = first_metadata_error {
-            report_collect_error(format_args!(
-                "non-fatal error while collecting metrics: skipped {metadata_error_count} metric group(s) with inconsistent metadata; first relative name: {name:?}"
-            ));
-        }
-
+        errors.report();
         grouped
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::hash::Hasher;
+
     use foundations_metrics_registry::proto::MetricType;
     use serde::Serialize;
 
@@ -555,5 +646,147 @@ mod tests {
     fn empty_family_encodes_nothing() {
         let family = Family::<Labels, Counter>::default();
         assert!(family.encode_metric_value().is_empty());
+    }
+
+    #[test]
+    fn get_or_create_with_skips_to_owned_on_cache_hit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let family = Family::<String, Counter>::default();
+        let calls = AtomicUsize::new(0);
+
+        family
+            .get_or_create_with("GET", || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                "GET".to_owned()
+            })
+            .inc();
+
+        family
+            .get_or_create_with("GET", || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                panic!("to_owned must not be called on cache hit");
+            })
+            .inc_by(2);
+
+        let owned = family.get_or_create_owned_with("GET", || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            panic!("to_owned must not be called on cache hit");
+        });
+        owned.inc();
+
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(owned.get(), 4);
+    }
+
+    #[test]
+    fn get_or_create_with_supports_custom_equivalent_borrowed_labels() {
+        use std::hash::Hasher;
+
+        #[derive(Eq, PartialEq)]
+        struct OwnedLabels(Box<[Box<str>]>);
+
+        impl Hash for OwnedLabels {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.0.len().hash(state);
+                for item in &self.0 {
+                    item.as_ref().hash(state);
+                }
+            }
+        }
+
+        struct BorrowedLabels<'a>(&'a [&'a str]);
+
+        impl Hash for BorrowedLabels<'_> {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.0.len().hash(state);
+                for &item in self.0 {
+                    item.hash(state);
+                }
+            }
+        }
+
+        impl Equivalent<OwnedLabels> for BorrowedLabels<'_> {
+            fn equivalent(&self, key: &OwnedLabels) -> bool {
+                self.0.len() == key.0.len()
+                    && self
+                        .0
+                        .iter()
+                        .zip(key.0.iter())
+                        .all(|(a, b)| *a == b.as_ref())
+            }
+        }
+
+        let family = Family::<OwnedLabels, Counter>::default();
+        let borrowed = BorrowedLabels(&["api", "200"]);
+
+        family
+            .get_or_create_with(&borrowed, || {
+                OwnedLabels(borrowed.0.iter().map(|&s| Box::from(s)).collect())
+            })
+            .inc();
+
+        family
+            .get_or_create_with(&borrowed, || {
+                panic!("to_owned must not be called on cache hit");
+            })
+            .inc_by(4);
+
+        assert_eq!(
+            family
+                .get_or_create_owned_with(&borrowed, || unreachable!())
+                .get(),
+            5
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "equivalent")]
+    fn get_or_create_with_panics_when_to_owned_is_not_equivalent() {
+        let family = Family::<String, Counter>::default();
+        let _ = family.get_or_create_with("expected", || "wrong".to_owned());
+    }
+
+    #[test]
+    fn get_or_create_with_panics_on_mismatched_hash_without_clobbering_existing() {
+        #[derive(Clone, Eq, PartialEq)]
+        struct OwnedKey(&'static str);
+
+        impl Hash for OwnedKey {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.0.hash(state);
+            }
+        }
+
+        struct BadBorrowed(&'static str);
+
+        impl Hash for BadBorrowed {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                12345_u64.hash(state);
+            }
+        }
+
+        impl Equivalent<OwnedKey> for BadBorrowed {
+            fn equivalent(&self, key: &OwnedKey) -> bool {
+                self.0 == key.0
+            }
+        }
+
+        let empty_family = Family::<OwnedKey, Counter>::default();
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = empty_family.get_or_create_with(&BadBorrowed("a"), || OwnedKey("a"));
+        }));
+        assert!(err.is_err());
+        assert!(!empty_family.remove(&OwnedKey("a")));
+
+        let family = Family::<OwnedKey, Counter>::default();
+        family.get_or_create(&OwnedKey("a")).inc_by(5);
+        family.get_or_create(&OwnedKey("b")).inc_by(1);
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = family.get_or_create_with(&BadBorrowed("a"), || OwnedKey("a"));
+        }));
+        assert!(err.is_err());
+        assert_eq!(family.get_or_create(&OwnedKey("a")).get(), 5);
+        assert_eq!(family.get_or_create(&OwnedKey("b")).get(), 1);
     }
 }
