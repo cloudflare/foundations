@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::ops::Deref;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use foundations_metrics_registry::proto;
 use parking_lot::Mutex;
@@ -70,6 +71,15 @@ pub(super) fn finish_exemplar(
         }),
         None => None,
     }
+}
+
+pub(super) fn system_time_to_timestamp(time: SystemTime) -> Option<Timestamp> {
+    let duration = time.duration_since(UNIX_EPOCH).ok()?;
+    let seconds = i64::try_from(duration.as_secs()).ok()?;
+    Some(Timestamp {
+        seconds,
+        nanos: duration.subsec_nanos() as i32,
+    })
 }
 
 /// A metric paired with exemplar storage.
@@ -155,6 +165,51 @@ impl<S> StoredExemplar<S> {
 }
 
 impl<S> ExemplarStorage<S> {
+    pub(super) fn record_single(&mut self, exemplar: StoredExemplar<S>, owner: &str) {
+        match self {
+            Self::Empty => *self = Self::Single(Some(exemplar)),
+            Self::Single(stored) => *stored = Some(exemplar),
+            Self::PerBucket(_) => unreachable!("{owner} uses single exemplar storage"),
+        }
+    }
+
+    pub(super) fn clone_single(&self, owner: &str) -> Option<StoredExemplar<S>> {
+        match self {
+            Self::Empty => None,
+            Self::Single(exemplar) => exemplar.clone(),
+            Self::PerBucket(_) => unreachable!("{owner} uses single exemplar storage"),
+        }
+    }
+
+    pub(super) fn record_bucket(&mut self, bucket: usize, exemplar: Exemplar<S, f64>) {
+        match self {
+            Self::Empty => {
+                let mut per_bucket = HashMap::new();
+                per_bucket.insert(bucket, exemplar);
+                *self = Self::PerBucket(per_bucket);
+            }
+            Self::PerBucket(exemplars) => {
+                exemplars.insert(bucket, exemplar);
+            }
+            Self::Single(_) => {
+                unreachable!("classic histogram uses per-bucket exemplar storage")
+            }
+        }
+    }
+
+    pub(super) fn clone_per_bucket(&self) -> Vec<(usize, Exemplar<S, f64>)> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::PerBucket(exemplars) => exemplars
+                .iter()
+                .map(|(&index, exemplar)| (index, exemplar.clone()))
+                .collect(),
+            Self::Single(_) => {
+                unreachable!("classic histogram uses per-bucket exemplar storage")
+            }
+        }
+    }
+
     fn clear(&mut self) {
         match self {
             Self::Empty => {}
@@ -749,5 +804,50 @@ mod tests {
         assert_eq!(trace_id(&exemplars[0]), Some("native"));
         assert!(exemplars[0].timestamp.is_some());
         assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn system_time_to_timestamp_handles_epoch_and_out_of_range() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let ts = system_time_to_timestamp(UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789))
+            .unwrap();
+        assert_eq!(ts.seconds, 1_700_000_000);
+        assert_eq!(ts.nanos, 123_456_789);
+
+        let epoch = system_time_to_timestamp(UNIX_EPOCH).unwrap();
+        assert_eq!(epoch.seconds, 0);
+        assert_eq!(epoch.nanos, 0);
+
+        assert!(system_time_to_timestamp(UNIX_EPOCH - Duration::from_secs(1)).is_none());
+    }
+
+    #[test]
+    fn classic_histogram_observe_with_exemplar_at_sets_optional_timestamp() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let histogram = WithExemplar::<Histogram, TraceLabels>::new(Histogram::new([0.1, 1.0]));
+        histogram.observe_with_exemplar_at(
+            TraceLabels {
+                trace_id: "stamped",
+            },
+            0.5,
+            Some(UNIX_EPOCH + Duration::new(500, 250)),
+        );
+        histogram.observe_with_exemplar_at(TraceLabels { trace_id: "none" }, 0.05, None);
+        histogram.observe_with_exemplar_at(
+            TraceLabels { trace_id: "before" },
+            2.0,
+            Some(UNIX_EPOCH - Duration::from_secs(5)),
+        );
+
+        let families = histogram.encode_metric_value();
+        let buckets = &families[0].metric[0].histogram.as_ref().unwrap().bucket;
+        assert!(buckets[0].exemplar.as_ref().unwrap().timestamp.is_none());
+        let stamped = buckets[1].exemplar.as_ref().unwrap();
+        assert_eq!(trace_id(stamped), Some("stamped"));
+        assert_eq!(stamped.timestamp.unwrap().seconds, 500);
+        assert_eq!(stamped.timestamp.unwrap().nanos, 250);
+        assert!(buckets[2].exemplar.as_ref().unwrap().timestamp.is_none());
     }
 }

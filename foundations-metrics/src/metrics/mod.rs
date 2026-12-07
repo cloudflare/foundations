@@ -41,6 +41,7 @@ mod gauge;
 mod histogram;
 mod low_cardinality;
 mod native_histogram;
+mod sharded_histogram;
 mod tls_counter;
 mod tls_histogram;
 
@@ -53,6 +54,7 @@ pub use histogram::{
 };
 pub use low_cardinality::{LowCardinalityFamily, LowCardinalityLabel};
 pub use native_histogram::{NativeHistogram, NativeHistogramBuilder, NativeTimeHistogram};
+pub use sharded_histogram::{ShardedHistogram, ShardedHistogramBuilder};
 pub use tls_counter::ThreadLocalCounter;
 pub use tls_histogram::ThreadLocalHistogram;
 

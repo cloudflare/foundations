@@ -1,9 +1,9 @@
-use std::collections::HashMap;
 use std::iter::once;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crossbeam_utils::CachePadded;
 use foundations_metrics_registry::proto::{self, Bucket, MetricType};
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -11,7 +11,7 @@ use serde::Serialize;
 use crate::{MetricFamily, value::EncodeMetricValue};
 
 use super::MetricConstructor;
-use super::exemplar::{Exemplar, ExemplarStorage, WithExemplar, finish_exemplar};
+use super::exemplar::{ExemplarStorage, WithExemplar, finish_exemplar};
 
 /// A classic fixed-bucket histogram.
 ///
@@ -92,6 +92,22 @@ impl ClassicHistogramBounds {
             buckets,
         }
     }
+
+    pub(super) fn snapshot_shards<'a>(
+        &self,
+        shards: impl IntoIterator<Item = &'a PaddedShard>,
+    ) -> HistogramSnapshot {
+        let mut sum = 0.0;
+        let mut nan_count = 0_u64;
+        let mut buckets = vec![0_u64; self.len()];
+
+        for shard in shards {
+            shard.accumulate_into(&mut sum, &mut nan_count, &mut buckets);
+        }
+
+        let count = buckets.iter().copied().fold(nan_count, u64::wrapping_add);
+        self.snapshot(sum, count, &buckets)
+    }
 }
 
 /// A point-in-time view of a histogram's sum, count, and buckets.
@@ -100,6 +116,71 @@ pub struct HistogramSnapshot {
     sum: f64,
     count: u64,
     buckets: Vec<(f64, u64)>,
+}
+
+const SHARD_SLOTS_PER_LINE: usize = 16; // 16 * 8B = 128B
+const SHARD_SUM_SLOT: usize = 0;
+const SHARD_NAN_COUNT_SLOT: usize = 1;
+const SHARD_FIRST_BUCKET_SLOT: usize = 2;
+
+pub(super) struct PaddedShard {
+    lines: Box<[CachePadded<[AtomicU64; SHARD_SLOTS_PER_LINE]>]>,
+}
+
+impl PaddedShard {
+    pub(super) fn new(num_buckets: usize) -> Self {
+        const { assert!(0.0_f64.to_bits() == 0) };
+        let total_slots = SHARD_FIRST_BUCKET_SLOT + num_buckets;
+        let num_lines = total_slots.div_ceil(SHARD_SLOTS_PER_LINE);
+        let lines: Box<[CachePadded<[AtomicU64; SHARD_SLOTS_PER_LINE]>]> = (0..num_lines)
+            .map(|_| CachePadded::new(std::array::from_fn(|_| AtomicU64::new(0))))
+            .collect();
+        Self { lines }
+    }
+
+    #[inline]
+    fn slot(&self, index: usize) -> &AtomicU64 {
+        &self.lines[index / SHARD_SLOTS_PER_LINE][index % SHARD_SLOTS_PER_LINE]
+    }
+
+    #[inline]
+    fn count_slot(&self, bucket_index: Option<usize>) -> &AtomicU64 {
+        match bucket_index {
+            Some(index) => self.slot(SHARD_FIRST_BUCKET_SLOT + index),
+            None => self.slot(SHARD_NAN_COUNT_SLOT),
+        }
+    }
+
+    #[inline]
+    pub(super) fn observe_single_writer(&self, value: f64, bucket_index: Option<usize>) {
+        let sum_slot = self.slot(SHARD_SUM_SLOT);
+        let sum = f64::from_bits(sum_slot.load(Ordering::Relaxed));
+        sum_slot.store((sum + value).to_bits(), Ordering::Relaxed);
+
+        let count_slot = self.count_slot(bucket_index);
+        let count = count_slot.load(Ordering::Relaxed);
+        count_slot.store(count.wrapping_add(1), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn observe_atomic(&self, value: f64, bucket_index: Option<usize>) {
+        super::update_f64(self.slot(SHARD_SUM_SLOT), |sum| sum + value);
+        self.count_slot(bucket_index)
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn accumulate_into(&self, sum: &mut f64, nan_count: &mut u64, buckets: &mut [u64]) {
+        *sum += f64::from_bits(self.slot(SHARD_SUM_SLOT).load(Ordering::Relaxed));
+        *nan_count =
+            nan_count.wrapping_add(self.slot(SHARD_NAN_COUNT_SLOT).load(Ordering::Relaxed));
+
+        for (index, total) in buckets.iter_mut().enumerate() {
+            *total = total.wrapping_add(
+                self.slot(SHARD_FIRST_BUCKET_SLOT + index)
+                    .load(Ordering::Relaxed),
+            );
+        }
+    }
 }
 
 impl Histogram {
@@ -189,67 +270,76 @@ pub(super) fn encode_snapshot(snapshot: HistogramSnapshot) -> Vec<MetricFamily> 
     }]
 }
 
-impl<S> WithExemplar<Histogram, S> {
-    /// Records `value` and stores the exemplar in the matching bucket.
-    pub fn observe_with_exemplar(&self, label_set: S, value: f64) {
-        let exemplar = Exemplar::new(label_set, value, None);
-        let mut exemplars = self.exemplars.lock();
-        if let Some(bucket) = self.inner.observe_and_bucket(value) {
-            match &mut *exemplars {
-                ExemplarStorage::Empty => {
-                    let mut per_bucket = HashMap::new();
-                    per_bucket.insert(bucket, exemplar);
-                    *exemplars = ExemplarStorage::PerBucket(per_bucket);
-                }
-                ExemplarStorage::PerBucket(exemplars) => {
-                    exemplars.insert(bucket, exemplar);
-                }
-                ExemplarStorage::Single(_) => {
-                    unreachable!("classic histogram uses per-bucket exemplar storage")
+pub(super) fn encode_with_per_bucket_exemplars<S: Serialize + Send + Sync + 'static>(
+    exemplars: &Mutex<ExemplarStorage<S>>,
+    snapshot: impl FnOnce() -> HistogramSnapshot,
+) -> Vec<MetricFamily> {
+    let stored_exemplars = exemplars.lock();
+    let exemplars = stored_exemplars.clone_per_bucket();
+    let snapshot = snapshot();
+    drop(stored_exemplars);
+
+    let mut families = encode_snapshot(snapshot);
+    let buckets = &mut families[0].metric[0]
+        .histogram
+        .as_mut()
+        .expect("histogram encoder always creates a histogram value")
+        .bucket;
+
+    for (index, exemplar) in exemplars {
+        if let Some(bucket) = buckets.get_mut(index) {
+            bucket.exemplar = finish_exemplar(Some(exemplar.encode()));
+        }
+    }
+
+    families
+}
+
+macro_rules! impl_classic_histogram_with_exemplar {
+    ($ty:ty) => {
+        impl<S> super::exemplar::WithExemplar<$ty, S> {
+            /// Records `value` and stores the exemplar in the matching bucket.
+            pub fn observe_with_exemplar(&self, label_set: S, value: f64) {
+                self.observe_with_exemplar_at(label_set, value, None);
+            }
+
+            /// Records `value` and stores the exemplar with an optional timestamp in
+            /// the matching bucket. Timestamps before `UNIX_EPOCH` or outside
+            /// protobuf's `Timestamp` range are omitted.
+            pub fn observe_with_exemplar_at(
+                &self,
+                label_set: S,
+                value: f64,
+                timestamp: Option<std::time::SystemTime>,
+            ) {
+                let timestamp = timestamp.and_then(super::exemplar::system_time_to_timestamp);
+                let exemplar = super::exemplar::Exemplar::new(label_set, value, timestamp);
+                let mut exemplars = self.exemplars.lock();
+                if let Some(bucket) = self.inner.observe_and_bucket(value) {
+                    exemplars.record_bucket(bucket, exemplar);
                 }
             }
         }
-    }
-}
 
-impl<S> EncodeMetricValue for WithExemplar<Histogram, S>
-where
-    S: Serialize + Send + Sync + 'static,
-{
-    fn encode_metric_value(&self) -> Vec<MetricFamily> {
-        let stored_exemplars = self.exemplars.lock();
-        let exemplars: Vec<_> = match &*stored_exemplars {
-            ExemplarStorage::Empty => Vec::new(),
-            ExemplarStorage::PerBucket(exemplars) => exemplars
-                .iter()
-                .map(|(&index, exemplar)| (index, exemplar.clone()))
-                .collect(),
-            ExemplarStorage::Single(_) => {
-                unreachable!("classic histogram uses per-bucket exemplar storage")
-            }
-        };
-        let snapshot = self.inner.snapshot();
-        drop(stored_exemplars);
-
-        let mut families = encode_snapshot(snapshot);
-        let buckets = &mut families[0].metric[0]
-            .histogram
-            .as_mut()
-            .expect("histogram encoder always creates a histogram value")
-            .bucket;
-
-        for (index, exemplar) in exemplars {
-            if let Some(bucket) = buckets.get_mut(index) {
-                bucket.exemplar = finish_exemplar(Some(exemplar.encode()));
+        impl<S> $crate::value::EncodeMetricValue for super::exemplar::WithExemplar<$ty, S>
+        where
+            S: serde::Serialize + Send + Sync + 'static,
+        {
+            fn encode_metric_value(&self) -> Vec<$crate::MetricFamily> {
+                super::histogram::encode_with_per_bucket_exemplars(&self.exemplars, || {
+                    self.inner.snapshot()
+                })
             }
         }
-
-        families
-    }
+    };
 }
+
+pub(super) use impl_classic_histogram_with_exemplar;
+
+impl_classic_histogram_with_exemplar!(Histogram);
 
 /// Constructs classic and time histograms with a fixed set of buckets.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct HistogramBuilder {
     /// Inclusive upper bounds for the histogram buckets.
     pub buckets: &'static [f64],
@@ -756,5 +846,28 @@ mod tests {
                     .iter()
                     .any(|label| label.name.as_deref() == Some("operation"))
         }));
+    }
+
+    #[test]
+    fn padded_shard_has_cache_line_aligned_layout() {
+        let cache_line_align = std::mem::align_of::<CachePadded<()>>();
+        assert_eq!(
+            std::mem::size_of::<CachePadded<[AtomicU64; SHARD_SLOTS_PER_LINE]>>(),
+            cache_line_align.max(SHARD_SLOTS_PER_LINE * std::mem::size_of::<AtomicU64>())
+        );
+        assert_eq!(
+            std::mem::align_of::<CachePadded<[AtomicU64; SHARD_SLOTS_PER_LINE]>>(),
+            cache_line_align
+        );
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        assert_eq!(cache_line_align, 128);
+
+        let single_line = PaddedShard::new(14);
+        assert_eq!(single_line.lines.len(), 1);
+        assert_eq!(single_line.lines.as_ptr() as usize % cache_line_align, 0);
+
+        let two_lines = PaddedShard::new(15);
+        assert_eq!(two_lines.lines.len(), 2);
+        assert_eq!(two_lines.lines.as_ptr() as usize % cache_line_align, 0);
     }
 }

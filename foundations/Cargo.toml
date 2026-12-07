@@ -356,6 +356,7 @@ neli-proc-macros = { workspace = true, optional = true }
 [dev-dependencies]
 backtrace = { workspace = true }
 criterion = { workspace = true, features = ["cargo_bench_support"] }
+crossbeam-utils = { workspace = true }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic", "trace"] }
 reqwest = { workspace = true }
 serde = { workspace = true, features = ["rc"] }
@@ -373,5 +374,10 @@ cc = { workspace = true, optional = true }
 
 [[bench]]
 name = "counters"
+harness = false
+required-features = ["metrics", "foundations-metrics-backend"]
+
+[[bench]]
+name = "histograms"
 harness = false
 required-features = ["metrics", "foundations-metrics-backend"]

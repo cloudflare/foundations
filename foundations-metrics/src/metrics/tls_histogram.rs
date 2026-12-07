@@ -1,14 +1,14 @@
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use thread_local::ThreadLocal;
 
 use crate::{EncodeMetricValue, MetricFamily};
 
 use super::MetricConstructor;
+use super::exemplar::WithExemplar;
 use super::histogram::{
-    ClassicHistogramBounds, HistogramBuilder, HistogramSnapshot, encode_snapshot,
+    ClassicHistogramBounds, HistogramBuilder, HistogramSnapshot, PaddedShard, encode_snapshot,
+    impl_classic_histogram_with_exemplar,
 };
 
 /// A classic fixed-bucket histogram with thread-local storage.
@@ -48,13 +48,7 @@ pub struct ThreadLocalHistogram {
 
 struct ThreadLocalHistogramState {
     bounds: ClassicHistogramBounds,
-    shards: ThreadLocal<Box<ShardState>>,
-}
-
-struct ShardState {
-    sum: AtomicU64,
-    count: AtomicU64,
-    buckets: Box<[AtomicU64]>,
+    shards: ThreadLocal<PaddedShard>,
 }
 
 impl ThreadLocalHistogram {
@@ -74,46 +68,23 @@ impl ThreadLocalHistogram {
     /// Records an observed value in the current thread's histogram storage.
     #[inline]
     pub fn observe(&self, value: f64) {
-        let shard = self.state.shards.get_or(|| {
-            Box::new(ShardState {
-                sum: AtomicU64::new(0.0_f64.to_bits()),
-                count: AtomicU64::new(0),
-                buckets: (0..self.state.bounds.len())
-                    .map(|_| AtomicU64::new(0))
-                    .collect(),
-            })
-        });
+        self.observe_and_bucket(value);
+    }
 
-        let sum = f64::from_bits(shard.sum.load(Ordering::Relaxed));
-        shard.sum.store((sum + value).to_bits(), Ordering::Relaxed);
-        let count = shard.count.load(Ordering::Relaxed);
-        shard.count.store(count.wrapping_add(1), Ordering::Relaxed);
-
-        let Some(index) = self.state.bounds.bucket_index(value) else {
-            return;
-        };
-        if let Some(bucket) = shard.buckets.get(index) {
-            let count = bucket.load(Ordering::Relaxed);
-            bucket.store(count.wrapping_add(1), Ordering::Relaxed);
-        }
+    #[inline]
+    pub(super) fn observe_and_bucket(&self, value: f64) -> Option<usize> {
+        let shard = self
+            .state
+            .shards
+            .get_or(|| PaddedShard::new(self.state.bounds.len()));
+        let index = self.state.bounds.bucket_index(value);
+        shard.observe_single_writer(value, index);
+        index
     }
 
     /// Returns a point-in-time aggregate snapshot of all thread-local values.
     pub fn snapshot(&self) -> HistogramSnapshot {
-        let mut sum = 0.0;
-        let mut count = 0_u64;
-        let mut buckets = vec![0_u64; self.state.bounds.len()];
-
-        for shard in self.state.shards.iter() {
-            sum += f64::from_bits(shard.sum.load(Ordering::Relaxed));
-            count = count.wrapping_add(shard.count.load(Ordering::Relaxed));
-
-            for (total, shard_count) in buckets.iter_mut().zip(shard.buckets.iter()) {
-                *total = total.wrapping_add(shard_count.load(Ordering::Relaxed));
-            }
-        }
-
-        self.state.bounds.snapshot(sum, count, &buckets)
+        self.state.bounds.snapshot_shards(self.state.shards.iter())
     }
 }
 
@@ -137,6 +108,14 @@ impl EncodeMetricValue for ThreadLocalHistogram {
 impl MetricConstructor<ThreadLocalHistogram> for HistogramBuilder {
     fn new_metric(&self) -> ThreadLocalHistogram {
         ThreadLocalHistogram::new(self.buckets.iter().copied())
+    }
+}
+
+impl_classic_histogram_with_exemplar!(ThreadLocalHistogram);
+
+impl<S> MetricConstructor<WithExemplar<ThreadLocalHistogram, S>> for HistogramBuilder {
+    fn new_metric(&self) -> WithExemplar<ThreadLocalHistogram, S> {
+        WithExemplar::new(MetricConstructor::<ThreadLocalHistogram>::new_metric(self))
     }
 }
 
@@ -259,6 +238,141 @@ mod tests {
                 (Some(2.0), Some(2)),
                 (Some(f64::INFINITY), Some(3)),
             ]
+        );
+    }
+
+    #[test]
+    fn concurrent_snapshot_keeps_sample_count_equal_to_plus_inf_bucket() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let histogram = ThreadLocalHistogram::new([0.1, 1.0, 10.0]);
+        let stop = Arc::new(AtomicBool::new(false));
+
+        std::thread::scope(|scope| {
+            for thread_idx in 0..4 {
+                let histogram = histogram.clone();
+                let stop = Arc::clone(&stop);
+                scope.spawn(move || {
+                    let value = match thread_idx {
+                        0 => 0.05,
+                        1 => 0.5,
+                        2 => 5.0,
+                        _ => 20.0,
+                    };
+                    while !stop.load(Ordering::Relaxed) {
+                        for _ in 0..100 {
+                            histogram.observe(value);
+                        }
+                    }
+                });
+            }
+
+            let mut prev_count = 0_u64;
+            for _ in 0..200 {
+                let families = histogram.encode_metric_value();
+                let encoded = families[0].metric[0].histogram.as_ref().unwrap();
+                let sample_count = encoded.sample_count.unwrap();
+                let inf_count = encoded.bucket.last().unwrap().cumulative_count.unwrap();
+                assert_eq!(
+                    sample_count, inf_count,
+                    "sample_count ({sample_count}) diverged from +Inf bucket ({inf_count})"
+                );
+                assert!(sample_count >= prev_count);
+                prev_count = sample_count;
+                std::thread::yield_now();
+            }
+
+            stop.store(true, Ordering::Relaxed);
+        });
+    }
+
+    #[test]
+    fn with_exemplar_unsampled_observe_never_locks_exemplars() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        #[derive(Clone, serde::Serialize)]
+        struct TraceLabels {
+            trace_id: &'static str,
+        }
+
+        let histogram = Arc::new(WithExemplar::<ThreadLocalHistogram, TraceLabels>::new(
+            ThreadLocalHistogram::new([0.1, 1.0]),
+        ));
+        let guard = histogram.exemplars.lock();
+
+        let writer = Arc::clone(&histogram);
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            writer.observe(0.5);
+            tx.send(()).unwrap();
+        });
+
+        rx.recv_timeout(Duration::from_secs(1))
+            .expect("unsampled observe must not block on exemplar lock");
+        drop(guard);
+        handle.join().unwrap();
+        assert_eq!(histogram.snapshot().count(), 1);
+    }
+
+    #[test]
+    fn with_exemplar_records_per_bucket_timestamps_and_ignores_nan() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        #[derive(Clone, serde::Serialize)]
+        struct TraceLabels {
+            trace_id: &'static str,
+        }
+
+        let histogram: WithExemplar<ThreadLocalHistogram, TraceLabels> = HistogramBuilder {
+            buckets: &[0.1, 1.0],
+        }
+        .new_metric();
+
+        histogram.observe_with_exemplar(TraceLabels { trace_id: "no_ts" }, 0.05);
+        histogram.observe_with_exemplar_at(
+            TraceLabels {
+                trace_id: "with_ts",
+            },
+            0.5,
+            Some(UNIX_EPOCH + Duration::new(1_700_000_000, 500_000_000)),
+        );
+        histogram.observe_with_exemplar_at(
+            TraceLabels {
+                trace_id: "pre_epoch",
+            },
+            5.0,
+            Some(UNIX_EPOCH - Duration::from_secs(1)),
+        );
+        histogram.observe_with_exemplar_at(
+            TraceLabels { trace_id: "nan" },
+            f64::NAN,
+            Some(UNIX_EPOCH + Duration::from_secs(10)),
+        );
+
+        let families = NamedMetric::new("tls_ex_seconds", "TLS exemplar.", histogram).encode();
+        let encoded = families[0].metric[0].histogram.as_ref().unwrap();
+        assert_eq!(encoded.sample_count, Some(4));
+        assert_eq!(encoded.bucket.last().unwrap().cumulative_count, Some(3));
+
+        let ex0 = encoded.bucket[0].exemplar.as_ref().unwrap();
+        assert_eq!(ex0.label[0].value.as_deref(), Some("no_ts"));
+        assert!(ex0.timestamp.is_none());
+
+        let ex1 = encoded.bucket[1].exemplar.as_ref().unwrap();
+        assert_eq!(ex1.label[0].value.as_deref(), Some("with_ts"));
+        let ts = ex1.timestamp.unwrap();
+        assert_eq!(ts.seconds, 1_700_000_000);
+        assert_eq!(ts.nanos, 500_000_000);
+
+        let ex2 = encoded.bucket[2].exemplar.as_ref().unwrap();
+        assert_eq!(ex2.label[0].value.as_deref(), Some("pre_epoch"));
+        assert!(ex2.timestamp.is_none());
+
+        let text = crate::encode_to_text(&families);
+        assert!(
+            text.contains("trace_id=\"with_ts\""),
+            "text output missing exemplar: {text}"
         );
     }
 }

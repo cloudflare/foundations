@@ -4,8 +4,15 @@ use syn::{Error, Expr, ExprLit, ExprStruct, Lit, Member, Result, UnOp};
 /// Validates that histogram bucket values are strictly increasing.
 /// Returns an error if the buckets are not valid.
 pub(crate) fn validate_histogram_buckets(expr: &ExprStruct) -> Result<()> {
-    let buckets = find_field(expr, "buckets")
-        .ok_or_else(|| Error::new_spanned(expr, "histogram builder must have a 'buckets' field"))?;
+    let Some(buckets) = find_field(expr, "buckets") else {
+        if expr.rest.is_some() {
+            return Ok(());
+        }
+        return Err(Error::new_spanned(
+            expr,
+            "histogram builder must have a 'buckets' field",
+        ));
+    };
 
     validate_bucket_array(buckets)
 }
