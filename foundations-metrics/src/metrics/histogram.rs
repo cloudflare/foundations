@@ -339,7 +339,7 @@ pub(super) use impl_classic_histogram_with_exemplar;
 impl_classic_histogram_with_exemplar!(Histogram);
 
 /// Constructs classic and time histograms with a fixed set of buckets.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HistogramBuilder {
     /// Inclusive upper bounds for the histogram buckets.
     pub buckets: &'static [f64],

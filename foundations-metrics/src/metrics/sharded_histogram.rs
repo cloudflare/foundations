@@ -161,7 +161,7 @@ impl_classic_histogram_with_exemplar!(ShardedHistogram);
 /// let latencies = Family::<Labels, ShardedHistogram, _>::new_with_constructor(builder);
 /// latencies.get_or_create(&Labels { route: "/ok" }).observe(0.25);
 /// ```
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShardedHistogramBuilder {
     /// Inclusive upper bounds for the histogram buckets.
     pub buckets: &'static [f64],
@@ -184,6 +184,12 @@ impl ShardedHistogramBuilder {
     pub const fn with_max_shards(mut self, max_shards: usize) -> Self {
         self.max_shards = max_shards;
         self
+    }
+}
+
+impl From<HistogramBuilder> for ShardedHistogramBuilder {
+    fn from(builder: HistogramBuilder) -> Self {
+        Self::new(builder.buckets)
     }
 }
 
@@ -403,6 +409,23 @@ mod tests {
         let ex = encoded.bucket[0].exemplar.as_ref().unwrap();
         assert_eq!(ex.label[0].value.as_deref(), Some("sharded"));
         assert_eq!(ex.timestamp.unwrap().seconds, 42);
+        let base = HistogramBuilder {
+            buckets: &[0.5, 1.0],
+        };
+        assert_eq!(
+            base,
+            HistogramBuilder {
+                buckets: &[0.5, 1.0],
+            }
+        );
+        assert_eq!(
+            ShardedHistogramBuilder::from(base),
+            ShardedHistogramBuilder::new(&[0.5, 1.0])
+        );
+        assert_ne!(
+            ShardedHistogramBuilder::from(base).with_max_shards(4),
+            ShardedHistogramBuilder::new(&[0.5, 1.0])
+        );
     }
 
     #[test]
