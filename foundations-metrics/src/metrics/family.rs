@@ -73,6 +73,13 @@ impl<M: ?Sized> Deref for FamilyMetricGuard<'_, M> {
     }
 }
 
+impl<M: ?Sized> AsRef<M> for FamilyMetricGuard<'_, M> {
+    #[inline]
+    fn as_ref(&self) -> &M {
+        self
+    }
+}
+
 impl<M: fmt::Debug + ?Sized> fmt::Debug for FamilyMetricGuard<'_, M> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&**self, formatter)
@@ -788,5 +795,18 @@ mod tests {
         assert!(err.is_err());
         assert_eq!(family.get_or_create(&OwnedKey("a")).get(), 5);
         assert_eq!(family.get_or_create(&OwnedKey("b")).get(), 1);
+    }
+
+    #[test]
+    fn guard_implements_as_ref() {
+        fn inc_via_as_ref(counter: impl AsRef<Counter>) {
+            counter.as_ref().inc();
+        }
+
+        let family = Family::<String, Counter>::default();
+        let guard = family.get_or_create_with("ok", || "ok".to_owned());
+        inc_via_as_ref(&guard);
+        inc_via_as_ref(guard);
+        assert_eq!(family.get_or_create(&"ok".to_owned()).get(), 2);
     }
 }

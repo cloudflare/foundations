@@ -1,7 +1,8 @@
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher};
+use std::marker::PhantomData;
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard as StdMutexGuard};
 
 use arc_swap::{ArcSwap, Guard};
 use equivalent::Equivalent;
@@ -88,12 +89,32 @@ pub struct ReadMostlyFamily<S, M, C = fn() -> M> {
 /// [`ReadMostlyFamily::get_or_create_owned_with`].
 /// Holding a guard pins the entire table snapshot in memory across concurrent
 /// updates or removals and occupies one of `arc_swap`'s bounded per-thread fast
-/// slots, so guards must not be stored in long-lived structs or held across
-/// `.await` points.
+/// slots. Like [`FamilyMetricGuard`](super::FamilyMetricGuard), this guard is
+/// `!Send` so it cannot accidentally be held across `.await` points in `Send`
+/// tasks or moved across threads:
+///
+/// ```compile_fail
+/// use foundations_metrics::{Counter, ReadMostlyFamilyGuard};
+///
+/// fn assert_send<T: Send>() {}
+/// assert_send::<ReadMostlyFamilyGuard<String, Counter>>();
+/// ```
 #[must_use = "if unused the family guard is immediately dropped"]
 pub struct ReadMostlyFamilyGuard<S, M> {
     table: Guard<Arc<Table<S, M>>>,
     index: usize,
+    _not_send: PhantomData<StdMutexGuard<'static, ()>>,
+}
+
+impl<S, M> ReadMostlyFamilyGuard<S, M> {
+    #[inline]
+    fn new(table: Guard<Arc<Table<S, M>>>, index: usize) -> Self {
+        Self {
+            table,
+            index,
+            _not_send: PhantomData,
+        }
+    }
 }
 
 impl<S, M> Deref for ReadMostlyFamilyGuard<S, M> {
@@ -105,6 +126,12 @@ impl<S, M> Deref for ReadMostlyFamilyGuard<S, M> {
     }
 }
 
+impl<S, M> AsRef<M> for ReadMostlyFamilyGuard<S, M> {
+    #[inline]
+    fn as_ref(&self) -> &M {
+        self
+    }
+}
 impl<S, M: fmt::Debug> fmt::Debug for ReadMostlyFamilyGuard<S, M> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&**self, formatter)
@@ -153,7 +180,7 @@ where
     {
         let table = self.inner.table.load();
         let index = table.get_index_of(&QueryRef(label_set))?;
-        Some(ReadMostlyFamilyGuard { table, index })
+        Some(ReadMostlyFamilyGuard::new(table, index))
     }
 
     /// Removes a label set, returning whether it was present.
@@ -236,7 +263,7 @@ where
     {
         let table = self.inner.table.load();
         if let Some(index) = table.get_index_of(&QueryRef(label_set)) {
-            return ReadMostlyFamilyGuard { table, index };
+            return ReadMostlyFamilyGuard::new(table, index);
         }
         drop(table);
 
@@ -255,10 +282,7 @@ where
         let _write_guard = self.inner.write_lock.lock();
         let current = self.inner.table.load();
         if let Some(index) = current.get_index_of(&QueryRef(label_set)) {
-            return ReadMostlyFamilyGuard {
-                table: current,
-                index,
-            };
+            return ReadMostlyFamilyGuard::new(current, index);
         }
 
         let owned = to_owned();
@@ -301,7 +325,7 @@ where
         drop(_write_guard);
         drop(old);
 
-        ReadMostlyFamilyGuard { table, index }
+        ReadMostlyFamilyGuard::new(table, index)
     }
 
     /// Returns an owned handle to the metric for `label_set`, creating it when
@@ -695,5 +719,20 @@ mod tests {
         assert!(err.is_err());
         assert_eq!(family.get(&OwnedKey("a")).unwrap().get(), 5);
         assert_eq!(family.get(&OwnedKey("b")).unwrap().get(), 1);
+    }
+
+    #[test]
+    fn guard_implements_as_ref_and_sync() {
+        fn assert_sync<T: Sync>() {}
+        fn inc_via_as_ref(counter: impl AsRef<Counter>) {
+            counter.as_ref().inc();
+        }
+
+        assert_sync::<ReadMostlyFamilyGuard<String, Counter>>();
+        let family = ReadMostlyFamily::<String, Counter>::default();
+        let guard = family.get_or_create_with("ok", || "ok".to_owned());
+        inc_via_as_ref(&guard);
+        inc_via_as_ref(guard);
+        assert_eq!(family.get("ok").unwrap().get(), 2);
     }
 }
