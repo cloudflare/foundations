@@ -38,6 +38,10 @@ parking_lot = { workspace = true }
 prost = { workspace = true }
 prost-types = { workspace = true }
 crossbeam-utils = { workspace = true }
+arc-swap = { workspace = true }
+equivalent = { workspace = true }
+indexmap = { workspace = true }
+rustc-hash = { workspace = true }
 
 [lints]
 workspace = true
