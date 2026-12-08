@@ -1,11 +1,11 @@
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
 
 use super::MetricConstructor;
 use super::exemplar::WithExemplar;
 use super::histogram::{
-    ClassicHistogramBounds, HistogramBuilder, HistogramSnapshot, PaddedShard, encode_snapshot,
+    ClassicHistogramBounds, HistogramBuilder, HistogramSnapshot, PaddedShardArray, encode_snapshot,
     impl_classic_histogram_with_exemplar,
 };
 use crate::{EncodeMetricValue, MetricFamily};
@@ -16,10 +16,12 @@ std::thread_local! {
     static THREAD_SHARD_ID: usize = NEXT_SHARD_ID.fetch_add(1, Ordering::Relaxed);
 }
 
-/// A classic fixed-bucket histogram backed by a bounded array of lazily
-/// allocated shards.
+/// A classic fixed-bucket histogram backed by a fixed-size array of
+/// cache-line-padded shards.
 ///
-/// Each shard is a single cache-line-aligned and padded allocation (128 bytes on x86_64 and aarch64).
+/// All shards are eagerly allocated together in a single cache-line-aligned
+/// buffer (128-byte shard boundaries on x86_64 and aarch64), avoiding both
+/// per-shard heap indirection and false sharing between adjacent shards.
 /// Threads are assigned deterministically to `thread_id % max_shards`, so memory
 /// stays bounded even when threads are short-lived, while contention drops by
 /// up to `max_shards`x compared to a single mutex. Unlike
@@ -54,8 +56,10 @@ pub struct ShardedHistogram {
 
 struct ShardedHistogramState {
     bounds: ClassicHistogramBounds,
-    shards: Box<[OnceLock<PaddedShard>]>,
-    shard_mask: Option<usize>,
+    // Single contiguous allocation of `max_shards` cache-line-aligned shards
+    // (no per-shard `OnceLock` or `Box` indirection; all mutable atomics live
+    // inside `shards`'s cache-line-padded heap buffer).
+    shards: PaddedShardArray,
 }
 
 impl ShardedHistogram {
@@ -64,7 +68,7 @@ impl ShardedHistogram {
     pub const DEFAULT_SHARDS: usize = 16;
 
     /// Creates a sharded histogram with the provided inclusive upper bounds
-    /// and at most `max_shards` lazily allocated shards.
+    /// and `max_shards` eagerly allocated shards.
     ///
     /// Bounds may be given in any order; they are sorted ascending. A terminal
     /// `f64::INFINITY` bucket is appended automatically.
@@ -80,15 +84,10 @@ impl ShardedHistogram {
         );
 
         let bounds = ClassicHistogramBounds::new(bounds);
-        let shards = (0..max_shards).map(|_| OnceLock::new()).collect();
-        let shard_mask = max_shards.is_power_of_two().then_some(max_shards - 1);
+        let shards = PaddedShardArray::new(max_shards, bounds.len());
 
         Self {
-            state: Arc::new(ShardedHistogramState {
-                bounds,
-                shards,
-                shard_mask,
-            }),
+            state: Arc::new(ShardedHistogramState { bounds, shards }),
         }
     }
 
@@ -105,22 +104,18 @@ impl ShardedHistogram {
 
     #[inline]
     pub(super) fn observe_and_bucket(&self, value: f64) -> Option<usize> {
-        let shard_idx = THREAD_SHARD_ID.with(|&id| match self.state.shard_mask {
-            Some(mask) => id & mask,
-            None => id % self.state.shards.len(),
-        });
-        let shard =
-            self.state.shards[shard_idx].get_or_init(|| PaddedShard::new(self.state.bounds.len()));
+        let shard_idx = THREAD_SHARD_ID.with(|&id| id % self.state.shards.len());
         let index = self.state.bounds.bucket_index(value);
-        shard.observe_atomic(value, index);
+        self.state
+            .shards
+            .shard(shard_idx)
+            .observe_atomic(value, index);
         index
     }
 
-    /// Returns a point-in-time aggregate snapshot across all initialized shards.
+    /// Returns a point-in-time aggregate snapshot across all shards.
     pub fn snapshot(&self) -> HistogramSnapshot {
-        self.state
-            .bounds
-            .snapshot_shards(self.state.shards.iter().filter_map(OnceLock::get))
+        self.state.bounds.snapshot_shards(self.state.shards.iter())
     }
 }
 
@@ -255,18 +250,10 @@ mod tests {
     }
 
     #[test]
-    fn shards_are_allocated_lazily_and_stay_bounded() {
+    fn shards_are_allocated_eagerly_and_stay_bounded() {
         let histogram = ShardedHistogram::new([1.0, 2.0], 4);
         assert_eq!(histogram.max_shards(), 4);
-        assert_eq!(
-            histogram
-                .state
-                .shards
-                .iter()
-                .filter(|slot| slot.get().is_some())
-                .count(),
-            0
-        );
+        assert_eq!(histogram.state.shards.len(), 4);
 
         let barrier = Arc::new(Barrier::new(17));
         std::thread::scope(|scope| {
@@ -283,13 +270,7 @@ mod tests {
             barrier.wait();
         });
 
-        let initialized = histogram
-            .state
-            .shards
-            .iter()
-            .filter(|slot| slot.get().is_some())
-            .count();
-        assert!((1..=4).contains(&initialized));
+        assert_eq!(histogram.max_shards(), 4);
         assert_eq!(histogram.snapshot().count(), 800);
         assert_eq!(histogram.snapshot().sum(), 1_200.0);
     }

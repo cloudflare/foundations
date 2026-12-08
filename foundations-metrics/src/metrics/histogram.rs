@@ -95,7 +95,7 @@ impl ClassicHistogramBounds {
 
     pub(super) fn snapshot_shards<'a>(
         &self,
-        shards: impl IntoIterator<Item = &'a PaddedShard>,
+        shards: impl IntoIterator<Item = ShardView<'a>>,
     ) -> HistogramSnapshot {
         let mut sum = 0.0;
         let mut nan_count = 0_u64;
@@ -118,41 +118,56 @@ pub struct HistogramSnapshot {
     buckets: Vec<(f64, u64)>,
 }
 
-const SHARD_SLOTS_PER_LINE: usize = 16; // 16 * 8B = 128B
+// Number of `AtomicU64` slots per `CachePadded` block (16 * 8B = 128B, matching
+// the 128-byte cache-line / spatial-prefetcher granularity of `CachePadded` on
+// x86_64 and aarch64).
+const SHARD_SLOTS_PER_LINE: usize = 16;
+// Slot layout within each shard's contiguous `ShardLine` slice:
+// - slot 0: sum of all observed values, stored as `f64::to_bits`
+// - slot 1: count of `NaN` observations (excluded from every bucket, including
+//   `+Inf`, so `sample_count` can be derived consistently as
+//   `nan_count + sum(buckets)` during lock-free scrapes)
+// - slots `2..2 + num_buckets`: non-cumulative bucket counts in the same order
+//   as `ClassicHistogramBounds` (with the terminal `+Inf` bucket last)
 const SHARD_SUM_SLOT: usize = 0;
 const SHARD_NAN_COUNT_SLOT: usize = 1;
 const SHARD_FIRST_BUCKET_SLOT: usize = 2;
 
-pub(super) struct PaddedShard {
-    lines: Box<[CachePadded<[AtomicU64; SHARD_SLOTS_PER_LINE]>]>,
+/// One cache-line-aligned block of 16 `AtomicU64` slots (128 bytes on x86_64
+/// and aarch64).
+///
+/// Using a slice of fixed-size `CachePadded<[AtomicU64; 16]>` blocks gives a
+/// dynamically sized shard buffer a single safe heap allocation whose start
+/// and end both align to `CachePadded` boundaries—preventing false sharing
+/// with neighboring allocator allocations or adjacent shards—without `unsafe`
+/// custom layouts.
+type ShardLine = CachePadded<[AtomicU64; SHARD_SLOTS_PER_LINE]>;
+
+/// Borrowed view over one shard's contiguous [`ShardLine`] slice.
+#[derive(Clone, Copy)]
+pub(super) struct ShardView<'a> {
+    lines: &'a [ShardLine],
 }
 
-impl PaddedShard {
-    pub(super) fn new(num_buckets: usize) -> Self {
-        const { assert!(0.0_f64.to_bits() == 0) };
-        let total_slots = SHARD_FIRST_BUCKET_SLOT + num_buckets;
-        let num_lines = total_slots.div_ceil(SHARD_SLOTS_PER_LINE);
-        let lines: Box<[CachePadded<[AtomicU64; SHARD_SLOTS_PER_LINE]>]> = (0..num_lines)
-            .map(|_| CachePadded::new(std::array::from_fn(|_| AtomicU64::new(0))))
-            .collect();
-        Self { lines }
-    }
-
+impl<'a> ShardView<'a> {
     #[inline]
-    fn slot(&self, index: usize) -> &AtomicU64 {
+    fn slot(self, index: usize) -> &'a AtomicU64 {
         &self.lines[index / SHARD_SLOTS_PER_LINE][index % SHARD_SLOTS_PER_LINE]
     }
 
     #[inline]
-    fn count_slot(&self, bucket_index: Option<usize>) -> &AtomicU64 {
+    fn count_slot(self, bucket_index: Option<usize>) -> &'a AtomicU64 {
         match bucket_index {
             Some(index) => self.slot(SHARD_FIRST_BUCKET_SLOT + index),
             None => self.slot(SHARD_NAN_COUNT_SLOT),
         }
     }
 
+    /// Updates a shard owned exclusively by a single writer thread (used by
+    /// `ThreadLocalHistogram`), avoiding atomic RMW instructions while still
+    /// allowing concurrent relaxed readers during scrapes.
     #[inline]
-    pub(super) fn observe_single_writer(&self, value: f64, bucket_index: Option<usize>) {
+    pub(super) fn observe_single_writer(self, value: f64, bucket_index: Option<usize>) {
         let sum_slot = self.slot(SHARD_SUM_SLOT);
         let sum = f64::from_bits(sum_slot.load(Ordering::Relaxed));
         sum_slot.store((sum + value).to_bits(), Ordering::Relaxed);
@@ -162,14 +177,16 @@ impl PaddedShard {
         count_slot.store(count.wrapping_add(1), Ordering::Relaxed);
     }
 
+    /// Updates a shard that may be written concurrently by multiple threads
+    /// (used by `ShardedHistogram`).
     #[inline]
-    pub(super) fn observe_atomic(&self, value: f64, bucket_index: Option<usize>) {
+    pub(super) fn observe_atomic(self, value: f64, bucket_index: Option<usize>) {
         super::update_f64(self.slot(SHARD_SUM_SLOT), |sum| sum + value);
         self.count_slot(bucket_index)
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(super) fn accumulate_into(&self, sum: &mut f64, nan_count: &mut u64, buckets: &mut [u64]) {
+    pub(super) fn accumulate_into(self, sum: &mut f64, nan_count: &mut u64, buckets: &mut [u64]) {
         *sum += f64::from_bits(self.slot(SHARD_SUM_SLOT).load(Ordering::Relaxed));
         *nan_count =
             nan_count.wrapping_add(self.slot(SHARD_NAN_COUNT_SLOT).load(Ordering::Relaxed));
@@ -180,6 +197,98 @@ impl PaddedShard {
                     .load(Ordering::Relaxed),
             );
         }
+    }
+}
+
+fn allocate_shard_lines(num_lines: usize) -> Box<[ShardLine]> {
+    const { assert!(0.0_f64.to_bits() == 0) };
+    (0..num_lines)
+        .map(|_| CachePadded::new(std::array::from_fn(|_| AtomicU64::new(0))))
+        .collect()
+}
+
+/// Owning handle to one heap-allocated, cache-line-aligned histogram shard.
+///
+/// Each shard occupies `ceil((2 + num_buckets) / 16)` [`ShardLine`] blocks in
+/// a single heap allocation (slot 0 = `sum`, slot 1 = `nan_count`, slots `2..`
+/// = per-bucket counts).
+///
+/// # False-sharing invariant
+///
+/// `PaddedShard` itself is only an immutable `Box<[...]>` pointer—all mutated
+/// atomics live inside the cache-line-aligned heap buffer—so storing
+/// `PaddedShard` values adjacent to other metadata (such as `ThreadLocal`
+/// slots) cannot cause false sharing. Do **not** add inline mutable fields to
+/// this struct.
+pub(super) struct PaddedShard {
+    lines: Box<[ShardLine]>,
+}
+
+impl PaddedShard {
+    pub(super) fn lines_for_buckets(num_buckets: usize) -> usize {
+        (SHARD_FIRST_BUCKET_SLOT + num_buckets).div_ceil(SHARD_SLOTS_PER_LINE)
+    }
+
+    pub(super) fn new(num_buckets: usize) -> Self {
+        Self {
+            lines: allocate_shard_lines(Self::lines_for_buckets(num_buckets)),
+        }
+    }
+
+    #[inline]
+    pub(super) fn view(&self) -> ShardView<'_> {
+        ShardView { lines: &self.lines }
+    }
+
+    #[inline]
+    pub(super) fn observe_single_writer(&self, value: f64, bucket_index: Option<usize>) {
+        self.view().observe_single_writer(value, bucket_index);
+    }
+}
+
+/// Fixed-size array of histogram shards packed into a single contiguous
+/// cache-line-aligned heap allocation.
+///
+/// Each shard occupies `lines_per_shard` consecutive [`ShardLine`] blocks, so
+/// every shard starts and ends on a `CachePadded` boundary (128 bytes on
+/// x86_64 and aarch64) with no per-shard pointer indirection or false sharing
+/// between adjacent shards.
+pub(super) struct PaddedShardArray {
+    lines: Box<[ShardLine]>,
+    num_shards: usize,
+    lines_per_shard: usize,
+}
+
+impl PaddedShardArray {
+    pub(super) fn new(num_shards: usize, num_buckets: usize) -> Self {
+        let lines_per_shard = PaddedShard::lines_for_buckets(num_buckets);
+        let total_lines = num_shards
+            .checked_mul(lines_per_shard)
+            .expect("sharded histogram shard allocation overflow");
+        Self {
+            lines: allocate_shard_lines(total_lines),
+            num_shards,
+            lines_per_shard,
+        }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.num_shards
+    }
+
+    #[inline]
+    pub(super) fn shard(&self, index: usize) -> ShardView<'_> {
+        let start = index * self.lines_per_shard;
+        ShardView {
+            lines: &self.lines[start..start + self.lines_per_shard],
+        }
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = ShardView<'_>> {
+        self.lines
+            .chunks_exact(self.lines_per_shard)
+            .map(|lines| ShardView { lines })
     }
 }
 
@@ -851,14 +960,12 @@ mod tests {
     #[test]
     fn padded_shard_has_cache_line_aligned_layout() {
         let cache_line_align = std::mem::align_of::<CachePadded<()>>();
+        let line_size = std::mem::size_of::<ShardLine>();
         assert_eq!(
-            std::mem::size_of::<CachePadded<[AtomicU64; SHARD_SLOTS_PER_LINE]>>(),
+            line_size,
             cache_line_align.max(SHARD_SLOTS_PER_LINE * std::mem::size_of::<AtomicU64>())
         );
-        assert_eq!(
-            std::mem::align_of::<CachePadded<[AtomicU64; SHARD_SLOTS_PER_LINE]>>(),
-            cache_line_align
-        );
+        assert_eq!(std::mem::align_of::<ShardLine>(), cache_line_align);
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         assert_eq!(cache_line_align, 128);
 
@@ -869,5 +976,29 @@ mod tests {
         let two_lines = PaddedShard::new(15);
         assert_eq!(two_lines.lines.len(), 2);
         assert_eq!(two_lines.lines.as_ptr() as usize % cache_line_align, 0);
+
+        let array_single = PaddedShardArray::new(4, 14);
+        assert_eq!(array_single.len(), 4);
+        assert_eq!(array_single.lines.len(), 4);
+        for idx in 0..4 {
+            let ptr = array_single.shard(idx).lines.as_ptr() as usize;
+            assert_eq!(ptr % cache_line_align, 0);
+            if idx > 0 {
+                let prev = array_single.shard(idx - 1).lines.as_ptr() as usize;
+                assert_eq!(ptr - prev, line_size);
+            }
+        }
+
+        let array_two = PaddedShardArray::new(4, 15);
+        assert_eq!(array_two.len(), 4);
+        assert_eq!(array_two.lines.len(), 8);
+        for idx in 0..4 {
+            let ptr = array_two.shard(idx).lines.as_ptr() as usize;
+            assert_eq!(ptr % cache_line_align, 0);
+            if idx > 0 {
+                let prev = array_two.shard(idx - 1).lines.as_ptr() as usize;
+                assert_eq!(ptr - prev, 2 * line_size);
+            }
+        }
     }
 }

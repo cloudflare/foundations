@@ -84,7 +84,9 @@ impl ThreadLocalHistogram {
 
     /// Returns a point-in-time aggregate snapshot of all thread-local values.
     pub fn snapshot(&self) -> HistogramSnapshot {
-        self.state.bounds.snapshot_shards(self.state.shards.iter())
+        self.state
+            .bounds
+            .snapshot_shards(self.state.shards.iter().map(PaddedShard::view))
     }
 }
 
