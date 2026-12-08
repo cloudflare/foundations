@@ -1,3 +1,4 @@
+use std::convert::Infallible;
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::marker::PhantomData;
@@ -261,31 +262,63 @@ where
     where
         Q: Hash + Equivalent<S> + ?Sized,
     {
+        match self.try_get_or_create_with(label_set, || Ok::<_, Infallible>(to_owned())) {
+            Ok(guard) => guard,
+            Err(never) => match never {},
+        }
+    }
+
+    /// Returns the metric for `label_set`, creating it with fallible
+    /// `to_owned()` when absent.
+    ///
+    /// On cache hits, this performs a wait-free lookup without locking,
+    /// allocating, or calling `to_owned`. If `to_owned()` returns `Err`, the
+    /// family is left unchanged and no metric is constructed.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error produced by `to_owned()` when `label_set` is absent
+    /// and key conversion fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `to_owned()` returns `Ok(owned)` where `owned` is not
+    /// [`Equivalent`] to `label_set`, or if its [`Hash`] disagrees with
+    /// [`Equivalent`].
+    #[inline]
+    pub fn try_get_or_create_with<Q, E>(
+        &self,
+        label_set: &Q,
+        to_owned: impl FnOnce() -> Result<S, E>,
+    ) -> Result<ReadMostlyFamilyGuard<S, M>, E>
+    where
+        Q: Hash + Equivalent<S> + ?Sized,
+    {
         let table = self.inner.table.load();
         if let Some(index) = table.get_index_of(&QueryRef(label_set)) {
-            return ReadMostlyFamilyGuard::new(table, index);
+            return Ok(ReadMostlyFamilyGuard::new(table, index));
         }
         drop(table);
 
-        self.get_or_create_slow(label_set, to_owned)
+        self.try_get_or_create_slow(label_set, to_owned)
     }
 
     #[cold]
-    fn get_or_create_slow<Q>(
+    fn try_get_or_create_slow<Q, E>(
         &self,
         label_set: &Q,
-        to_owned: impl FnOnce() -> S,
-    ) -> ReadMostlyFamilyGuard<S, M>
+        to_owned: impl FnOnce() -> Result<S, E>,
+    ) -> Result<ReadMostlyFamilyGuard<S, M>, E>
     where
         Q: Hash + Equivalent<S> + ?Sized,
     {
         let _write_guard = self.inner.write_lock.lock();
         let current = self.inner.table.load();
         if let Some(index) = current.get_index_of(&QueryRef(label_set)) {
-            return ReadMostlyFamilyGuard::new(current, index);
+            return Ok(ReadMostlyFamilyGuard::new(current, index));
         }
 
-        let owned = to_owned();
+        let owned = to_owned()?;
         assert!(
             label_set.equivalent(&owned),
             "get_or_create_with: to_owned() must produce a key equivalent to label_set"
@@ -325,7 +358,7 @@ where
         drop(_write_guard);
         drop(old);
 
-        ReadMostlyFamilyGuard::new(table, index)
+        Ok(ReadMostlyFamilyGuard::new(table, index))
     }
 
     /// Returns an owned handle to the metric for `label_set`, creating it when
@@ -351,6 +384,32 @@ where
         M: Clone,
     {
         M::clone(&self.get_or_create_with(label_set, to_owned))
+    }
+
+    /// Returns an owned handle to the metric for `label_set`, creating it with
+    /// fallible `to_owned()` when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error produced by `to_owned()` when `label_set` is absent
+    /// and key conversion fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `to_owned()` returns `Ok(owned)` where `owned` is not
+    /// [`Equivalent`] to `label_set`, or if its [`Hash`] disagrees with
+    /// [`Equivalent`].
+    pub fn try_get_or_create_owned_with<Q, E>(
+        &self,
+        label_set: &Q,
+        to_owned: impl FnOnce() -> Result<S, E>,
+    ) -> Result<M, E>
+    where
+        Q: Hash + Equivalent<S> + ?Sized,
+        M: Clone,
+    {
+        self.try_get_or_create_with(label_set, to_owned)
+            .map(|guard| M::clone(&guard))
     }
 }
 
@@ -734,5 +793,44 @@ mod tests {
         inc_via_as_ref(&guard);
         inc_via_as_ref(guard);
         assert_eq!(family.get("ok").unwrap().get(), 2);
+    }
+
+    #[test]
+    fn try_get_or_create_with_propagates_err_and_skips_closure_on_hit() {
+        let constructed = Arc::new(AtomicUsize::new(0));
+        let family = ReadMostlyFamily::<String, Counter, _>::new_with_constructor({
+            let constructed = Arc::clone(&constructed);
+            move || {
+                constructed.fetch_add(1, Ordering::Relaxed);
+                Counter::default()
+            }
+        });
+
+        let err = family.try_get_or_create_with("bad", || Err::<String, _>("rejected"));
+        assert_eq!(err.unwrap_err(), "rejected");
+        assert_eq!(constructed.load(Ordering::Relaxed), 0);
+        assert!(family.get("bad").is_none());
+
+        family
+            .try_get_or_create_with("ok", || Ok::<_, &str>("ok".to_owned()))
+            .unwrap()
+            .inc();
+        assert_eq!(constructed.load(Ordering::Relaxed), 1);
+
+        // Cache hit must not invoke `to_owned`, even if it would fail.
+        family
+            .try_get_or_create_with("ok", || Err::<String, _>("must not run"))
+            .unwrap()
+            .inc();
+        let owned = family
+            .try_get_or_create_owned_with("ok", || Err::<String, _>("must not run"))
+            .unwrap();
+        owned.inc();
+        assert_eq!(family.get("ok").unwrap().get(), 3);
+
+        let owned_err =
+            family.try_get_or_create_owned_with("missing", || Err::<String, _>("limit"));
+        assert_eq!(owned_err.unwrap_err(), "limit");
+        assert_eq!(constructed.load(Ordering::Relaxed), 1);
     }
 }

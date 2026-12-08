@@ -1,3 +1,4 @@
+use std::convert::Infallible;
 use std::fmt;
 use std::hash::{BuildHasher, Hash, RandomState};
 use std::ops::Deref;
@@ -180,15 +181,50 @@ where
     where
         Q: Hash + Equivalent<S> + ?Sized,
     {
+        match self.try_get_or_create_with(label_set, || Ok::<_, Infallible>(to_owned())) {
+            Ok(guard) => guard,
+            Err(never) => match never {},
+        }
+    }
+
+    /// Returns the metric for `label_set`, creating it with fallible
+    /// `to_owned()` when absent.
+    ///
+    /// When the entry already exists, `label_set` is looked up without cloning
+    /// or calling `to_owned`. If `to_owned()` returns `Err`, the family is left
+    /// unchanged and no metric is constructed.
+    ///
+    /// The returned guard keeps the family read-locked. Holding it while
+    /// accessing another label set in the same family can deadlock if that
+    /// second label set needs to be created.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error produced by `to_owned()` when `label_set` is absent
+    /// and key conversion fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `to_owned()` returns `Ok(owned)` where `owned` is not
+    /// [`Equivalent`] to `label_set`, or if its [`Hash`] disagrees with
+    /// [`Equivalent`].
+    pub fn try_get_or_create_with<Q, E>(
+        &self,
+        label_set: &Q,
+        to_owned: impl FnOnce() -> Result<S, E>,
+    ) -> Result<FamilyMetricGuard<'_, M>, E>
+    where
+        Q: Hash + Equivalent<S> + ?Sized,
+    {
         if let Ok(metric) =
             RwLockReadGuard::try_map(self.metrics.read(), |metrics| metrics.get(label_set))
         {
-            return FamilyMetricGuard::new(metric);
+            return Ok(FamilyMetricGuard::new(metric));
         }
 
         let mut metrics = self.metrics.write();
         if !metrics.contains_key(label_set) {
-            let owned = to_owned();
+            let owned = to_owned()?;
             assert!(
                 label_set.equivalent(&owned),
                 "get_or_create_with: to_owned() must produce a key equivalent to label_set"
@@ -206,11 +242,14 @@ where
         }
 
         let metrics = RwLockWriteGuard::downgrade(metrics);
-        FamilyMetricGuard::new(RwLockReadGuard::map(metrics, |metrics| {
-            metrics
-                .get(label_set)
-                .expect("metric exists after it was inserted (key Hash must match Equivalent)")
-        }))
+        Ok(FamilyMetricGuard::new(RwLockReadGuard::map(
+            metrics,
+            |metrics| {
+                metrics
+                    .get(label_set)
+                    .expect("metric exists after it was inserted (key Hash must match Equivalent)")
+            },
+        )))
     }
 
     /// Returns an owned handle to the metric for `label_set`, creating it when
@@ -266,6 +305,35 @@ where
         M: Clone,
     {
         M::clone(&self.get_or_create_with(label_set, to_owned))
+    }
+
+    /// Returns an owned handle to the metric for `label_set`, creating it with
+    /// fallible `to_owned()` when absent.
+    ///
+    /// Like [`get_or_create_owned`](Self::get_or_create_owned), the returned
+    /// handle does not hold the family read lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error produced by `to_owned()` when `label_set` is absent
+    /// and key conversion fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `to_owned()` returns `Ok(owned)` where `owned` is not
+    /// [`Equivalent`] to `label_set`, or if its [`Hash`] disagrees with
+    /// [`Equivalent`].
+    pub fn try_get_or_create_owned_with<Q, E>(
+        &self,
+        label_set: &Q,
+        to_owned: impl FnOnce() -> Result<S, E>,
+    ) -> Result<M, E>
+    where
+        Q: Hash + Equivalent<S> + ?Sized,
+        M: Clone,
+    {
+        self.try_get_or_create_with(label_set, to_owned)
+            .map(|guard| M::clone(&guard))
     }
 
     /// Removes a label set, returning whether it was present.
@@ -808,5 +876,46 @@ mod tests {
         inc_via_as_ref(&guard);
         inc_via_as_ref(guard);
         assert_eq!(family.get_or_create(&"ok".to_owned()).get(), 2);
+    }
+
+    #[test]
+    fn try_get_or_create_with_propagates_err_and_skips_closure_on_hit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let constructed = Arc::new(AtomicUsize::new(0));
+        let family = Family::<String, Counter, _>::new_with_constructor({
+            let constructed = Arc::clone(&constructed);
+            move || {
+                constructed.fetch_add(1, Ordering::Relaxed);
+                Counter::default()
+            }
+        });
+
+        let err = family.try_get_or_create_with("bad", || Err::<String, _>("rejected"));
+        assert_eq!(err.unwrap_err(), "rejected");
+        assert_eq!(constructed.load(Ordering::Relaxed), 0);
+        assert!(!family.remove(&"bad".to_owned()));
+
+        family
+            .try_get_or_create_with("ok", || Ok::<_, &str>("ok".to_owned()))
+            .unwrap()
+            .inc();
+        assert_eq!(constructed.load(Ordering::Relaxed), 1);
+
+        // Cache hit must not invoke `to_owned`, even if it would fail.
+        family
+            .try_get_or_create_with("ok", || Err::<String, _>("must not run"))
+            .unwrap()
+            .inc();
+        let owned = family
+            .try_get_or_create_owned_with("ok", || Err::<String, _>("must not run"))
+            .unwrap();
+        owned.inc();
+        assert_eq!(family.get_or_create(&"ok".to_owned()).get(), 3);
+
+        let owned_err =
+            family.try_get_or_create_owned_with("missing", || Err::<String, _>("limit"));
+        assert_eq!(owned_err.unwrap_err(), "limit");
+        assert_eq!(constructed.load(Ordering::Relaxed), 1);
     }
 }
