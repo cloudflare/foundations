@@ -430,7 +430,6 @@ pub fn to_yaml_string(settings: &impl Settings) -> BootstrapResult<String> {
     #[cfg(feature = "serde-saphyr")]
     let yaml = {
         let saphyr_settings = serde_saphyr::ser_options! {
-            empty_as_braces: true,
             indent_step: 2,
             // Need this so the truncate calculation below doesn't break
             compact_list_indent: false,
