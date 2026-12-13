@@ -144,6 +144,9 @@ allow_list! {
     pub static SENTRY_EXTRAS = [
         #[cfg(target_arch = "x86_64")]
         readlink,
+        readlinkat if [ // Some glibc versions implement `readlink` via `readlinkat(AT_FDCWD, ...)`
+            ArgCmp::Equal { arg_idx: 0, value: (sys::AT_FDCWD as u64).into() } // dirfd = AT_FDCWD
+        ],
         uname
     ]
 }

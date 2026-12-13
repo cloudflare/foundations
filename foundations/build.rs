@@ -179,6 +179,7 @@ mod security {
             .allowlist_var("PR_TSC_SIGSEGV")
             .allowlist_var("PR_GET_SECCOMP")
             .allowlist_var("PR_SET_NAME")
+            .allowlist_var("AT_FDCWD")
             .derive_default(true)
             .parse_callbacks(Box::new(CargoCallbacksIgnoreGenHeaders::new(
                 out_dir.to_owned(),
