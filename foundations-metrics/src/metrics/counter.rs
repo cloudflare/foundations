@@ -1,12 +1,15 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use foundations_metrics_registry::proto::{self, MetricType};
 use serde::Serialize;
 
 use super::IntoF64;
-use super::exemplar::{Exemplar, ExemplarStorage, StoredExemplar, WithExemplar, finish_exemplar};
+use super::exemplar::{
+    Exemplar, StoredExemplar, WithExemplar, finish_exemplar, system_time_to_timestamp,
+};
 
 use crate::{MetricFamily, value::EncodeMetricValue};
 
@@ -172,20 +175,24 @@ macro_rules! impl_counter_with_exemplar {
             /// Increments the counter by `value`, records the exemplar, and
             /// returns the previous total.
             pub fn inc_by_with_exemplar(&self, label_set: S, value: $value) -> $value {
-                let exemplar = StoredExemplar::$variant(Exemplar::new(label_set, value, None));
+                self.inc_by_with_exemplar_at(label_set, value, None)
+            }
+
+            /// Increments the counter by `value`, records the exemplar with an
+            /// optional timestamp, and returns the previous total. Timestamps
+            /// before `UNIX_EPOCH` or outside protobuf's `Timestamp` range are
+            /// omitted.
+            pub fn inc_by_with_exemplar_at(
+                &self,
+                label_set: S,
+                value: $value,
+                timestamp: Option<SystemTime>,
+            ) -> $value {
+                let timestamp = timestamp.and_then(system_time_to_timestamp);
+                let exemplar = StoredExemplar::$variant(Exemplar::new(label_set, value, timestamp));
                 let mut exemplars = self.exemplars.lock();
                 let previous = self.inner.inc_by(value);
-
-                match &mut *exemplars {
-                    ExemplarStorage::Empty => {
-                        *exemplars = ExemplarStorage::Single(Some(exemplar));
-                    }
-                    ExemplarStorage::Single(stored) => *stored = Some(exemplar),
-                    ExemplarStorage::PerBucket(_) => {
-                        unreachable!("counter uses single exemplar storage")
-                    }
-                }
-
+                exemplars.record_single(exemplar, "counter");
                 previous
             }
         }
@@ -204,11 +211,7 @@ where
 {
     fn encode_metric_value(&self) -> Vec<MetricFamily> {
         let exemplars = self.exemplars.lock();
-        let exemplar = match &*exemplars {
-            ExemplarStorage::Empty => None,
-            ExemplarStorage::Single(exemplar) => exemplar.clone(),
-            ExemplarStorage::PerBucket(_) => unreachable!("counter uses single exemplar storage"),
-        };
+        let exemplar = exemplars.clone_single("counter");
         let value = self.inner.get().into_f64();
         drop(exemplars);
 
@@ -287,5 +290,51 @@ mod tests {
         let float = Counter::<f64>::default();
         float.inc_by(1.5);
         assert_eq!(encoded_value(float), 1.5);
+    }
+
+    #[test]
+    fn inc_by_with_exemplar_at_records_optional_timestamp() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        #[derive(Clone, serde::Serialize)]
+        struct TraceLabels {
+            trace_id: &'static str,
+        }
+
+        let counter = WithExemplar::<Counter<u64>, TraceLabels>::default();
+        assert_eq!(
+            counter.inc_by_with_exemplar_at(
+                TraceLabels { trace_id: "ts" },
+                3,
+                Some(UNIX_EPOCH + Duration::new(1_700_000_123, 45)),
+            ),
+            0
+        );
+        let families = counter.encode_metric_value();
+        let exemplar = families[0].metric[0]
+            .counter
+            .as_ref()
+            .unwrap()
+            .exemplar
+            .as_ref()
+            .unwrap();
+        assert_eq!(exemplar.value, Some(3.0));
+        assert_eq!(exemplar.timestamp.unwrap().seconds, 1_700_000_123);
+        assert_eq!(exemplar.timestamp.unwrap().nanos, 45);
+
+        counter.inc_by_with_exemplar_at(
+            TraceLabels { trace_id: "pre" },
+            2,
+            Some(UNIX_EPOCH - Duration::from_secs(1)),
+        );
+        let families = counter.encode_metric_value();
+        let exemplar = families[0].metric[0]
+            .counter
+            .as_ref()
+            .unwrap()
+            .exemplar
+            .as_ref()
+            .unwrap();
+        assert!(exemplar.timestamp.is_none());
     }
 }

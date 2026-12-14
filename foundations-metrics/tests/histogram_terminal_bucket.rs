@@ -9,8 +9,8 @@
 //! sentinel.
 
 use foundations_metrics::{
-    EncodeMetric, Histogram, NamedMetric, NativeHistogram, TimeHistogram, encode_to_protobuf,
-    encode_to_text,
+    EncodeMetric, Histogram, NamedMetric, NativeHistogram, ShardedHistogram, ThreadLocalHistogram,
+    TimeHistogram, encode_to_protobuf, encode_to_text,
 };
 use foundations_metrics_registry::proto::MetricFamily;
 use prost::Message;
@@ -131,5 +131,29 @@ fn native_histogram_classic_buckets_terminate_with_infinity() {
 
     assert_terminates_with_infinity(
         &NamedMetric::new("demo_native_seconds", "Demo.", histogram).encode(),
+    );
+}
+
+#[test]
+fn thread_local_histogram_terminates_with_infinity() {
+    let histogram = ThreadLocalHistogram::new(BOUNDS);
+    histogram.observe(0.05);
+    histogram.observe(0.2);
+    histogram.observe(999.0);
+
+    assert_terminates_with_infinity(
+        &NamedMetric::new("demo_tls_seconds", "Demo.", histogram).encode(),
+    );
+}
+
+#[test]
+fn sharded_histogram_terminates_with_infinity() {
+    let histogram = ShardedHistogram::new(BOUNDS, 4);
+    histogram.observe(0.05);
+    histogram.observe(0.2);
+    histogram.observe(999.0);
+
+    assert_terminates_with_infinity(
+        &NamedMetric::new("demo_sharded_seconds", "Demo.", histogram).encode(),
     );
 }
