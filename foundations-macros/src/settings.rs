@@ -281,11 +281,24 @@ fn add_default_attrs(options: &Options, attrs: &mut Vec<Attribute>) {
     let crate_path = &options.crate_path;
     let serde_path = quote!(#crate_path::reexports_for_macros::serde).to_string();
 
-    attrs.push(parse_quote!(#[derive(
-        Clone,
-        #crate_path::reexports_for_macros::serde::Serialize,
-        #crate_path::reexports_for_macros::serde::Deserialize,
-    )]));
+    // The derive goes in front of the item's first `serde` attribute, because
+    // serde's helper attributes, e.g. `#[serde(rename_all = "...")]`, must
+    // follow the derive that introduces them. The attributes before it stay in
+    // front of the derive, so that attribute macros whose output serde must
+    // see, such as serde_with's `#[serde_as]`, still expand first.
+    let derive_index = attrs
+        .iter()
+        .position(|attr| attr.path().is_ident("serde"))
+        .unwrap_or(attrs.len());
+
+    attrs.insert(
+        derive_index,
+        parse_quote!(#[derive(
+            Clone,
+            #crate_path::reexports_for_macros::serde::Serialize,
+            #crate_path::reexports_for_macros::serde::Deserialize,
+        )]),
+    );
 
     if options.impl_debug {
         attrs.push(parse_quote!(#[derive(Debug)]));
@@ -304,9 +317,12 @@ fn impl_settings_trait(options: &Options, item: &ItemStruct) -> Result<proc_macr
     let (impl_generics, ty_generics, where_clause) = item.generics.split_for_impl();
     let mut doc_comments_impl = quote! {};
 
+    let rename_all = serde_rename(&item.attrs, "rename_all");
+
     for field in &item.fields {
         if let Some(name) = &field.ident {
-            let impl_for_field = impl_settings_trait_for_field(options, field, name);
+            let impl_for_field =
+                impl_settings_trait_for_field(options, field, name, rename_all.as_deref());
 
             doc_comments_impl.append_all(impl_for_field);
         }
@@ -329,10 +345,11 @@ fn impl_settings_trait_for_field(
     options: &Options,
     field: &Field,
     name: &Ident,
+    rename_all: Option<&str>,
 ) -> proc_macro2::TokenStream {
     let crate_path = &options.crate_path;
     let span = field.ty.span();
-    let name_str = serialized_field_name(field, name);
+    let name_str = serialized_field_name(field, name, rename_all);
     let docs = extract_doc_comments(&field.attrs);
 
     let cfg_attrs = field
@@ -434,18 +451,68 @@ fn is_array_zst(ty: &Type) -> bool {
 }
 
 /// Returns the key serde serializes `field` under: its `serde(rename)` if
-/// present, otherwise its name.
-fn serialized_field_name(field: &Field, name: &Ident) -> String {
+/// present, otherwise its name with the container's `serde(rename_all)` rule
+/// applied.
+fn serialized_field_name(field: &Field, name: &Ident, rename_all: Option<&str>) -> String {
+    if let Some(rename) = serde_rename(&field.attrs, "rename") {
+        return rename;
+    }
+
     // serde drops the `r#` prefix of raw identifiers from the serialized key.
-    serde_rename(&field.attrs).unwrap_or_else(|| name.unraw().to_string())
+    let name = name.unraw().to_string();
+
+    match rename_all {
+        Some(rule) => apply_rename_all(rule, &name),
+        None => name,
+    }
 }
 
-/// Returns the serialize name of `serde(rename = "...")` or
-/// `serde(rename(serialize = "...", deserialize = "..."))` in `attrs`.
+/// Applies a `serde(rename_all = "...")` rule to a field name, matching
+/// serde's `RenameRule::apply_to_field`. Field names are expected to be in
+/// snake_case.
+fn apply_rename_all(rule: &str, field: &str) -> String {
+    match rule {
+        "UPPERCASE" | "SCREAMING_SNAKE_CASE" => field.to_ascii_uppercase(),
+        "PascalCase" => {
+            let mut pascal = String::new();
+            let mut capitalize = true;
+
+            for ch in field.chars() {
+                if ch == '_' {
+                    capitalize = true;
+                } else if capitalize {
+                    pascal.push(ch.to_ascii_uppercase());
+                    capitalize = false;
+                } else {
+                    pascal.push(ch);
+                }
+            }
+
+            pascal
+        }
+        "camelCase" => {
+            let pascal = apply_rename_all("PascalCase", field);
+            let mut chars = pascal.chars();
+
+            match chars.next() {
+                Some(first) => first.to_ascii_lowercase().to_string() + chars.as_str(),
+                None => pascal,
+            }
+        }
+        "kebab-case" => field.replace('_', "-"),
+        "SCREAMING-KEBAB-CASE" => field.to_ascii_uppercase().replace('_', "-"),
+        // "lowercase", "snake_case", and invalid rules (which serde rejects).
+        _ => field.to_string(),
+    }
+}
+
+/// Returns the serialize name of `serde(<key> = "...")` or
+/// `serde(<key>(serialize = "...", deserialize = "..."))` in `attrs`, where
+/// `key` is `rename` or `rename_all`.
 ///
 /// This is not part of [`SerdeArgs`], because serde allows the serialize and
-/// deserialize names to be given in separate `rename` arguments.
-fn serde_rename(attrs: &[Attribute]) -> Option<String> {
+/// deserialize names to be given in separate arguments.
+fn serde_rename(attrs: &[Attribute], key: &str) -> Option<String> {
     #[derive(FromMeta)]
     #[darling(allow_unknown_fields)]
     struct RenameArgs {
@@ -461,7 +528,7 @@ fn serde_rename(attrs: &[Attribute]) -> Option<String> {
         })
         .flatten()
         .filter_map(|meta| match meta {
-            NestedMeta::Meta(meta) if meta.path().is_ident("rename") => Some(meta),
+            NestedMeta::Meta(meta) if meta.path().is_ident(key) => Some(meta),
             _ => None,
         })
         .find_map(|meta| match &meta {
@@ -1283,6 +1350,45 @@ mod tests {
             let err = expand_from_parsed(options, src).unwrap_err().to_string();
 
             assert_eq!(err, expected);
+        }
+    }
+
+    /// The serde derive goes before the item's `serde` attributes, which it
+    /// introduces, but after its other attributes, so that attribute macros
+    /// such as `#[serde_as]` still expand first.
+    #[test]
+    fn serde_derive_position() {
+        let mut attrs: Vec<Attribute> = vec![
+            parse_quote!(#[serde_as]),
+            parse_quote!(#[serde(rename_all = "camelCase")]),
+        ];
+
+        add_default_attrs(&Options::default(), &mut attrs);
+
+        let paths = attrs
+            .iter()
+            .map(|attr| attr.path().to_token_stream().to_string())
+            .collect::<Vec<_>>();
+
+        assert_eq!(paths[..3], ["serde_as", "derive", "serde"]);
+    }
+
+    /// `rename_all` rules produce the same field keys as serde.
+    #[test]
+    fn rename_all_rules() {
+        let cases = [
+            ("lowercase", "max_conns"),
+            ("UPPERCASE", "MAX_CONNS"),
+            ("PascalCase", "MaxConns"),
+            ("camelCase", "maxConns"),
+            ("snake_case", "max_conns"),
+            ("SCREAMING_SNAKE_CASE", "MAX_CONNS"),
+            ("kebab-case", "max-conns"),
+            ("SCREAMING-KEBAB-CASE", "MAX-CONNS"),
+        ];
+
+        for (rule, expected) in cases {
+            assert_eq!(apply_rename_all(rule, "max_conns"), expected, "{rule}");
         }
     }
 }
