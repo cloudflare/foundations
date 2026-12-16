@@ -1,6 +1,8 @@
 use foundations::settings::collections::Map;
 use foundations::settings::net::SocketAddr;
-use foundations::settings::{from_file, from_yaml_str, settings, to_yaml_string};
+use foundations::settings::{
+    from_file, from_files, from_yaml_str, settings, to_yaml_file, to_yaml_string,
+};
 
 #[settings]
 struct NestedStruct {
@@ -426,4 +428,38 @@ fn memory_profiler_settings_on_all_platforms() {
         from_yaml_str("memory_profiler:\n  enabled: false\n  sample_interval: 20\n").unwrap();
 
     assert_eq!(settings.memory_profiler.sample_interval, 20);
+}
+
+#[test]
+fn read_error_names_the_settings_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let present = dir.path().join("present.yaml");
+    std::fs::write(&present, "x: 1\n").unwrap();
+    let missing = dir.path().join("missing.yaml");
+
+    let err = from_files::<SimpleStruct, _, _>([&present, &missing]).unwrap_err();
+    let msg = format!("{err:#}");
+
+    assert!(msg.contains(&missing.display().to_string()), "{msg}");
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::NotFound),
+    );
+}
+
+#[test]
+fn create_error_names_the_settings_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("no-such-dir").join("settings.yaml");
+
+    let err = to_yaml_file(&SimpleStruct::default(), &path).unwrap_err();
+    let msg = format!("{err:#}");
+
+    assert!(msg.contains(&path.display().to_string()), "{msg}");
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::NotFound),
+    );
 }
