@@ -148,6 +148,7 @@ pub mod net;
 pub mod secret;
 
 use crate::BootstrapResult;
+use anyhow::Context as _;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
@@ -539,10 +540,13 @@ pub fn to_yaml_string(settings: &impl Settings) -> BootstrapResult<String> {
 
 /// Write the YAML representation of the documented settings to file.
 pub fn to_yaml_file(settings: &impl Settings, path: impl AsRef<Path>) -> BootstrapResult<()> {
-    Ok(io::Write::write_all(
-        &mut File::create(path)?,
-        to_yaml_string(settings)?.as_bytes(),
-    )?)
+    let path = path.as_ref();
+    let mut file = File::create(path)
+        .with_context(|| format!("failed to create settings file `{}`", path.display()))?;
+    let yaml = to_yaml_string(settings)?;
+
+    io::Write::write_all(&mut file, yaml.as_bytes())
+        .with_context(|| format!("failed to write settings file `{}`", path.display()))
 }
 
 /// Parse settings from YAML string.
@@ -617,7 +621,9 @@ where
     let mut data = String::new();
 
     for path in paths {
-        let file_data = std::fs::read_to_string(path)?;
+        let path = path.as_ref();
+        let file_data = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read settings file `{}`", path.display()))?;
 
         if !data.is_empty() && !data.ends_with('\n') {
             data.push('\n');
