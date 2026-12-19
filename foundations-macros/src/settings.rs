@@ -4,6 +4,7 @@ use darling::ast::NestedMeta;
 use darling::util::{Flag, Override};
 use proc_macro::TokenStream;
 use quote::{ToTokens, TokenStreamExt, quote, quote_spanned};
+use serde_rename_rule::RenameRule;
 use syn::ext::IdentExt;
 use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
@@ -461,48 +462,10 @@ fn serialized_field_name(field: &Field, name: &Ident, rename_all: Option<&str>) 
     // serde drops the `r#` prefix of raw identifiers from the serialized key.
     let name = name.unraw().to_string();
 
-    match rename_all {
-        Some(rule) => apply_rename_all(rule, &name),
+    match rename_all.and_then(|rule| rule.parse::<RenameRule>().ok()) {
+        Some(rule) => rule.apply_to_field(&name),
+        // Either there is no rule, or it is invalid and serde rejects it.
         None => name,
-    }
-}
-
-/// Applies a `serde(rename_all = "...")` rule to a field name, matching
-/// serde's `RenameRule::apply_to_field`. Field names are expected to be in
-/// snake_case.
-fn apply_rename_all(rule: &str, field: &str) -> String {
-    match rule {
-        "UPPERCASE" | "SCREAMING_SNAKE_CASE" => field.to_ascii_uppercase(),
-        "PascalCase" => {
-            let mut pascal = String::new();
-            let mut capitalize = true;
-
-            for ch in field.chars() {
-                if ch == '_' {
-                    capitalize = true;
-                } else if capitalize {
-                    pascal.push(ch.to_ascii_uppercase());
-                    capitalize = false;
-                } else {
-                    pascal.push(ch);
-                }
-            }
-
-            pascal
-        }
-        "camelCase" => {
-            let pascal = apply_rename_all("PascalCase", field);
-            let mut chars = pascal.chars();
-
-            match chars.next() {
-                Some(first) => first.to_ascii_lowercase().to_string() + chars.as_str(),
-                None => pascal,
-            }
-        }
-        "kebab-case" => field.replace('_', "-"),
-        "SCREAMING-KEBAB-CASE" => field.to_ascii_uppercase().replace('_', "-"),
-        // "lowercase", "snake_case", and invalid rules (which serde rejects).
-        _ => field.to_string(),
     }
 }
 
@@ -1387,8 +1350,15 @@ mod tests {
             ("SCREAMING-KEBAB-CASE", "MAX-CONNS"),
         ];
 
+        let field: Field = parse_quote!(max_conns: u32);
+        let name = field.ident.as_ref().unwrap();
+
         for (rule, expected) in cases {
-            assert_eq!(apply_rename_all(rule, "max_conns"), expected, "{rule}");
+            assert_eq!(
+                serialized_field_name(&field, name, Some(rule)),
+                expected,
+                "{rule}"
+            );
         }
     }
 }
