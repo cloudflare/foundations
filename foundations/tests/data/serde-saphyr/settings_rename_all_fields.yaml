@@ -1,0 +1,12 @@
+# A field renamed by the struct's `rename_all`.
+listenAddr: 0
+# A field-level rename takes precedence over `rename_all`.
+max-conns: 0
+# A nested struct renamed by the struct's `rename_all`.
+upstreamPool:
+  # A field, which is named the same as another field.
+  a: 0
+  # multi-line
+  # doc comment
+  b: 11
+  c: 0
