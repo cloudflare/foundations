@@ -3,10 +3,10 @@ use crate::{BootstrapError, BootstrapResult, Result};
 use anyhow::bail;
 use jemalloc_pprof::JemallocProfCtl;
 use once_cell::sync::OnceCell;
-use std::ffi::CStr;
 use std::io::Read;
 use std::sync::OnceLock;
 use std::sync::mpsc::{self};
+use tikv_jemalloc_ctl::{background_thread, profiling};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
 // TODO(once_cell_try): replace with `std::sync::OnceLock`
@@ -23,34 +23,6 @@ enum HeapProfileFormat {
 struct HeapProfileRequest {
     format: HeapProfileFormat,
     send_response: oneshot::Sender<Result<Vec<u8>>>,
-}
-
-mod control {
-    use super::*;
-
-    pub(super) const OPT_PROF: &CStr = cstr(b"opt.prof\0");
-    pub(super) const PROF_ACTIVE: &CStr = cstr(b"prof.active\0");
-    pub(super) const PROF_RESET: &CStr = cstr(b"prof.reset\0");
-
-    #[cfg(target_os = "linux")]
-    pub(super) const BACKGROUND_THREAD: &CStr = cstr(b"background_thread\0");
-
-    // NOTE: safe wrappers that also guarantee that control name is a null-terminated C string.
-    pub(super) fn write<T>(name: &CStr, value: T) -> tikv_jemalloc_ctl::Result<()> {
-        unsafe { tikv_jemalloc_ctl::raw::write(name.to_bytes_with_nul(), value) }
-    }
-
-    pub(super) fn profiling_enabled() -> bool {
-        unsafe { tikv_jemalloc_ctl::raw::read(OPT_PROF.to_bytes_with_nul()) }
-            .expect("jemalloc must be compiled with profiling enabled")
-    }
-
-    const fn cstr(bytes: &[u8]) -> &CStr {
-        match CStr::from_bytes_until_nul(bytes) {
-            Ok(s) => s,
-            Err(_) => panic!("control name should be null-terminated"),
-        }
-    }
 }
 
 // NOTE: prevent direct construction by the external code.
@@ -206,22 +178,23 @@ async fn request_heap_profile(format: HeapProfileFormat) -> Result<Vec<u8>> {
 }
 
 fn init_profiler(settings: &MemoryProfilerSettings) -> BootstrapResult<Option<MemoryProfiler>> {
-    if !control::profiling_enabled() {
+    if !profiling::prof::read().expect("jemalloc must be compiled with profiling enabled") {
         return Ok(None);
     }
 
     // Disable profiling before resetting it so no samples are collected using stale settings.
-    control::write(control::PROF_ACTIVE, false)
+    profiling::prof_active::write(false)
         .map_err(|e| BootstrapError::new(e).context("failed to deactivate profiling"))?;
 
-    control::write(control::PROF_RESET, usize::from(settings.sample_interval))
+    // SAFETY: Called once during profiler initialization with profiling deactivated.
+    unsafe { profiling::prof_reset(usize::from(settings.sample_interval)) }
         .map_err(|e| BootstrapError::new(e).context("failed to set sample interval"))?;
 
     if !settings.enabled {
         return Ok(None);
     }
 
-    control::write(control::BACKGROUND_THREAD, true).map_err(|e| {
+    background_thread::write(true).map_err(|e| {
         BootstrapError::new(e).context("failed to activate background thread collection")
     })?;
 
@@ -232,7 +205,7 @@ fn init_profiler(settings: &MemoryProfilerSettings) -> BootstrapResult<Option<Me
 
     std::thread::spawn(move || heap_profile_thread(request_receiver));
 
-    control::write(control::PROF_ACTIVE, true)
+    profiling::prof_active::write(true)
         .map_err(|e| BootstrapError::new(e).context("failed to activate profiling"))?;
 
     Ok(Some(MemoryProfiler { _seal: Seal }))

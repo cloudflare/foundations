@@ -324,7 +324,6 @@ is-terminal = { workspace = true, optional = true }
 local-ip-address = { workspace = true, optional = true }
 lock_api = { workspace = true, optional = true }
 log = { workspace = true, optional = true }
-mappings = { workspace = true, optional = true }
 num = { workspace = true, optional = true }
 parking_lot_core = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
@@ -335,7 +334,7 @@ tower = { workspace = true, optional = true }
 # TODO: remove before next major release
 sentry-core = { workspace = true, optional = true }
 
-# tikv-jemallocator doesn't test Windows targets, so Windows keeps the system allocator.
+# tikv-jemallocator doesn't test Windows MSVC targets, so Windows keeps the system allocator.
 [target.'cfg(not(windows))'.dependencies]
 tikv-jemallocator = { workspace = true, optional = true, features = [
     "profiling",
@@ -346,6 +345,7 @@ tikv-jemallocator = { workspace = true, optional = true, features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 tikv-jemalloc-ctl = { workspace = true, optional = true, features = [
     "use_std",
+    "profiling",
 ] }
 jemalloc_pprof = { workspace = true, optional = true }
 
