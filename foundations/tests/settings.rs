@@ -72,6 +72,18 @@ struct RenamedFields {
 }
 
 #[settings]
+#[serde(rename_all = "camelCase")]
+struct RenameAllFields {
+    /// A field renamed by the struct's `rename_all`.
+    listen_addr: u32,
+    /// A field-level rename takes precedence over `rename_all`.
+    #[serde(rename = "max-conns")]
+    max_connections: u32,
+    /// A nested struct renamed by the struct's `rename_all`.
+    upstream_pool: NestedStruct,
+}
+
+#[settings]
 enum SomeEnum {
     VariantA,
     #[default]
@@ -267,6 +279,14 @@ fn raw_identifier_doc_comments() {
 #[test]
 fn renamed_field_doc_comments() {
     assert_ser_eq!(RenamedFields::default(), "settings_renamed_fields.yaml");
+}
+
+#[test]
+fn rename_all_doc_comments() {
+    assert_ser_eq!(
+        RenameAllFields::default(),
+        "settings_rename_all_fields.yaml"
+    );
 }
 
 #[test]
