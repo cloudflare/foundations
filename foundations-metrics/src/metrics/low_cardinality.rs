@@ -4,9 +4,8 @@ use std::sync::{Arc, OnceLock};
 
 use serde::Serialize;
 
-use super::family::MetricConstructor;
-use crate::diagnostics::report_collect_error;
-use crate::{MetricFamily, labels::to_label_pairs, value::EncodeMetricValue};
+use super::family::{MetricConstructor, encode_family_entries};
+use crate::{MetricFamily, value::EncodeMetricValue};
 
 /// A finite label set with bounded, compile-time known cardinality.
 ///
@@ -141,82 +140,14 @@ where
             .iter()
             .filter(|slot| slot.get().is_some())
             .count();
-        let mut grouped: Vec<MetricFamily> = Vec::new();
-        let mut first_label_error = None;
-        let mut label_error_count = 0;
-        let mut first_metadata_error = None;
-        let mut metadata_error_count = 0;
-
-        for (label_set, metric) in self.slots.iter().filter_map(OnceLock::get) {
-            let mut labels = match to_label_pairs(label_set) {
-                Ok(labels) => labels,
-                Err(error) => {
-                    label_error_count += 1;
-                    first_label_error.get_or_insert(error);
-                    continue;
-                }
-            };
-
-            let encoded = metric.encode_metric_value();
-            let mut remaining_rows: usize = encoded
+        let (grouped, errors) = encode_family_entries(
+            metric_count,
+            self.slots
                 .iter()
-                .filter(|family| !family.metric.is_empty())
-                .map(|family| family.metric.len())
-                .sum();
-
-            for mut family in encoded {
-                if family.metric.is_empty() {
-                    continue;
-                }
-
-                for row in &mut family.metric {
-                    remaining_rows -= 1;
-
-                    // Prepend so family labels stay before any metric-specific
-                    // labels (e.g. a histogram's `le`). Move into the final
-                    // consumer; clone for the rest.
-                    if remaining_rows == 0 {
-                        row.label.splice(0..0, labels.drain(..));
-                    } else {
-                        row.label.splice(0..0, labels.iter().cloned());
-                    }
-                }
-
-                if let Some(existing) = grouped
-                    .iter_mut()
-                    .find(|existing| existing.name == family.name)
-                {
-                    if existing.help != family.help
-                        || existing.r#type != family.r#type
-                        || existing.unit != family.unit
-                    {
-                        metadata_error_count += 1;
-                        first_metadata_error.get_or_insert_with(|| family.name.clone());
-                        continue;
-                    }
-
-                    existing.metric.append(&mut family.metric);
-                } else {
-                    family
-                        .metric
-                        .reserve(metric_count.saturating_sub(family.metric.len()));
-                    grouped.push(family);
-                }
-            }
-        }
-
-        if let Some(error) = first_label_error {
-            report_collect_error(format_args!(
-                "non-fatal error while collecting metrics: skipped {label_error_count} label set(s); first serialization error: {error}"
-            ));
-        }
-
-        if let Some(name) = first_metadata_error {
-            report_collect_error(format_args!(
-                "non-fatal error while collecting metrics: skipped {metadata_error_count} metric group(s) with inconsistent metadata; first relative name: {name:?}"
-            ));
-        }
-
+                .filter_map(OnceLock::get)
+                .map(|(label_set, metric)| (label_set, metric)),
+        );
+        errors.report();
         grouped
     }
 }
