@@ -13,6 +13,8 @@ use syn::{
     MetaNameValue, Path, Type, parse_macro_input, parse_quote,
 };
 
+type SpannedString = darling::util::SpannedValue<String>;
+
 const ERR_NOT_STRUCT_OR_ENUM: &str = "Settings should be either structure or enum.";
 
 const ERR_NON_UNIT_OR_NEW_TYPE_VARIANT: &str = "Settings enum variant should either be a unit variant (e.g. `Enum::Foo`) \
@@ -318,12 +320,17 @@ fn impl_settings_trait(options: &Options, item: &ItemStruct) -> Result<proc_macr
     let (impl_generics, ty_generics, where_clause) = item.generics.split_for_impl();
     let mut doc_comments_impl = quote! {};
 
-    let rename_all = serde_rename(&item.attrs, "rename_all");
+    let rename_all = serde_rename(&item.attrs, "rename_all")
+        .map(|s| {
+            s.parse::<RenameRule>()
+                .map_err(|e| syn::Error::new(s.span(), e))
+        })
+        .transpose()?;
 
     for field in &item.fields {
         if let Some(name) = &field.ident {
             let impl_for_field =
-                impl_settings_trait_for_field(options, field, name, rename_all.as_deref());
+                impl_settings_trait_for_field(options, field, name, rename_all.as_ref());
 
             doc_comments_impl.append_all(impl_for_field);
         }
@@ -346,7 +353,7 @@ fn impl_settings_trait_for_field(
     options: &Options,
     field: &Field,
     name: &Ident,
-    rename_all: Option<&str>,
+    rename_all: Option<&RenameRule>,
 ) -> proc_macro2::TokenStream {
     let crate_path = &options.crate_path;
     let span = field.ty.span();
@@ -454,17 +461,16 @@ fn is_array_zst(ty: &Type) -> bool {
 /// Returns the key serde serializes `field` under: its `serde(rename)` if
 /// present, otherwise its name with the container's `serde(rename_all)` rule
 /// applied.
-fn serialized_field_name(field: &Field, name: &Ident, rename_all: Option<&str>) -> String {
+fn serialized_field_name(field: &Field, name: &Ident, rename_all: Option<&RenameRule>) -> String {
     if let Some(rename) = serde_rename(&field.attrs, "rename") {
-        return rename;
+        return rename.into_inner();
     }
 
     // serde drops the `r#` prefix of raw identifiers from the serialized key.
     let name = name.unraw().to_string();
 
-    match rename_all.and_then(|rule| rule.parse::<RenameRule>().ok()) {
+    match rename_all {
         Some(rule) => rule.apply_to_field(&name),
-        // Either there is no rule, or it is invalid and serde rejects it.
         None => name,
     }
 }
@@ -475,11 +481,11 @@ fn serialized_field_name(field: &Field, name: &Ident, rename_all: Option<&str>) 
 ///
 /// This is not part of [`SerdeArgs`], because serde allows the serialize and
 /// deserialize names to be given in separate arguments.
-fn serde_rename(attrs: &[Attribute], key: &str) -> Option<String> {
+fn serde_rename(attrs: &[Attribute], key: &str) -> Option<SpannedString> {
     #[derive(FromMeta)]
     #[darling(allow_unknown_fields)]
     struct RenameArgs {
-        serialize: Option<String>,
+        serialize: Option<SpannedString>,
     }
 
     attrs
@@ -495,7 +501,7 @@ fn serde_rename(attrs: &[Attribute], key: &str) -> Option<String> {
             _ => None,
         })
         .find_map(|meta| match &meta {
-            Meta::NameValue(_) => String::from_meta(&meta).ok(),
+            Meta::NameValue(_) => SpannedString::from_meta(&meta).ok(),
             _ => RenameArgs::from_meta(&meta).ok()?.serialize,
         })
 }
@@ -1354,10 +1360,11 @@ mod tests {
         let name = field.ident.as_ref().unwrap();
 
         for (rule, expected) in cases {
+            let rule: RenameRule = rule.parse().unwrap();
             assert_eq!(
-                serialized_field_name(&field, name, Some(rule)),
+                serialized_field_name(&field, name, Some(&rule)),
                 expected,
-                "{rule}"
+                "{rule}",
             );
         }
     }
