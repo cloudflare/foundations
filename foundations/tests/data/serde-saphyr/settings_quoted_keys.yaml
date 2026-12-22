@@ -1,0 +1,103 @@
+# A renamed field whose name has to be quoted.
+"listen:addr": 127.0.0.1:80
+# A nested struct whose name has to be quoted.
+"true":
+  # A field, which is named the same as another field.
+  a: 0
+  # multi-line
+  # doc comment
+  b: 11
+  c: 0
+# Values with colons
+values:
+  - http://localhost:80
+  - "\"a\": b"
+# Map items
+items:
+  plain:
+    # A field, which is named the same as another field.
+    a: 0
+    # multi-line
+    # doc comment
+    b: 11
+    c: 0
+  it's:
+    # A field, which is named the same as another field.
+    a: 0
+    # multi-line
+    # doc comment
+    b: 11
+    c: 0
+  "8080":
+    # A field, which is named the same as another field.
+    a: 0
+    # multi-line
+    # doc comment
+    b: 11
+    c: 0
+  "10.0.0.1:80":
+    # A field, which is named the same as another field.
+    a: 0
+    # multi-line
+    # doc comment
+    b: 11
+    c: 0
+  "[::1]:80":
+    # A field, which is named the same as another field.
+    a: 0
+    # multi-line
+    # doc comment
+    b: 11
+    c: 0
+  "a: b":
+    # A field, which is named the same as another field.
+    a: 0
+    # multi-line
+    # doc comment
+    b: 11
+    c: 0
+  "say \"hi\": \\":
+    # A field, which is named the same as another field.
+    a: 0
+    # multi-line
+    # doc comment
+    b: 11
+    c: 0
+  "'single': quotes":
+    # A field, which is named the same as another field.
+    a: 0
+    # multi-line
+    # doc comment
+    b: 11
+    c: 0
+  "tab\tand\u0001control":
+    # A field, which is named the same as another field.
+    a: 0
+    # multi-line
+    # doc comment
+    b: 11
+    c: 0
+  "café: 🦀":
+    # A field, which is named the same as another field.
+    a: 0
+    # multi-line
+    # doc comment
+    b: 11
+    c: 0
+  "":
+    # A field, which is named the same as another field.
+    a: 0
+    # multi-line
+    # doc comment
+    b: 11
+    c: 0
+# List items
+list:
+    # The first field of a list item.
+  - "a: b": 0
+    # The second field of a list item.
+    "8080": 0
+    # The first field of a list item.
+  - "a: b": 0
+    # The second field of a list item.
+    "8080": 0

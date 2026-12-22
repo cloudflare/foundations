@@ -457,10 +457,43 @@ pub trait Settings: Default + Clone + Serialize + DeserializeOwned + Debug + 'st
     }
 }
 
+const LIST_ITEM_PREFIX: &str = "- ";
+
+/// Finds the colon that ends the key on a line of generated YAML.
+///
+/// Colons inside a quoted key are skipped. A line without a key, such as a list item with a string
+/// value, yields its first colon.
+fn find_key_end(line: &str) -> Option<usize> {
+    let key = line.trim_start();
+    let key = key.strip_prefix(LIST_ITEM_PREFIX).unwrap_or(key);
+
+    let Some(quote @ ('"' | '\'')) = key.chars().next() else {
+        return line.find(':');
+    };
+
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    // A doubled quote, which is how single-quoted keys escape a quote, closes and reopens the key.
+    let key_len = key.find(|c: char| {
+        if escaped {
+            escaped = false;
+            return false;
+        }
+
+        escaped = quote == '"' && c == '\\';
+        in_quotes ^= c == quote;
+
+        c == ':' && !in_quotes
+    });
+
+    key_len
+        .map(|key_len| line.len() - key.len() + key_len)
+        .or_else(|| line.find(':'))
+}
+
 /// Serialize documented settings as a YAML string.
 pub fn to_yaml_string(settings: &impl Settings) -> BootstrapResult<String> {
-    const LIST_ITEM_PREFIX: &str = "- ";
-
     #[cfg(feature = "serde-saphyr")]
     let yaml = {
         let saphyr_settings = serde_saphyr::ser_options! {
@@ -492,7 +525,7 @@ pub fn to_yaml_string(settings: &impl Settings) -> BootstrapResult<String> {
         // an indent_step of 2 spaces, so we know we need to truncate by `spaces / 2`.
         key_stack.truncate(spaces / 2);
 
-        if let Some(colon_idx) = line.find(':') {
+        if let Some(colon_idx) = find_key_end(line) {
             let mut field_name = line[spaces..colon_idx].trim().to_string();
             let is_list_item = field_name.starts_with(LIST_ITEM_PREFIX);
 
@@ -519,6 +552,11 @@ pub fn to_yaml_string(settings: &impl Settings) -> BootstrapResult<String> {
             } else {
                 // A key at or left of a list's dash ends that list.
                 list_indices.retain(|&(indent, _)| indent < spaces);
+            }
+
+            // Doc comments are stored under the raw key, but YAML quotes some keys.
+            if field_name.starts_with(['"', '\'']) {
+                field_name = from_yaml_str(&field_name).unwrap_or(field_name);
             }
 
             key_stack.push(field_name);
@@ -633,4 +671,28 @@ where
     }
 
     from_yaml_str(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_end() {
+        for (line, key) in [
+            ("foo: a:b", "foo"),
+            ("  it's: 'a:b'", "  it's"),
+            (r#"  "a: b": "c: d""#, r#"  "a: b""#),
+            (r#"- "a\": \\": 1"#, r#"- "a\": \\""#),
+            ("- 'a: b': 1", "- 'a: b'"),
+            ("'it''s: \\': 1", "'it''s: \\'"),
+            // Not keys
+            (r#"- "a: b""#, r#"- "a"#),
+            ("- http://localhost", "- http"),
+        ] {
+            assert_eq!(find_key_end(line), Some(key.len()), "{line}");
+        }
+
+        assert_eq!(find_key_end(r#"- "foo""#), None);
+    }
 }
