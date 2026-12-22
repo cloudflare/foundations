@@ -55,8 +55,9 @@ enum TraceEventType {
     End,
 }
 
-fn escape(s: &str) -> String {
-    s.escape_default().to_string()
+/// Formats `s` as a JSON string, including the surrounding quotes.
+fn json_string(s: &str) -> String {
+    serde_json::to_string(s).expect("serializing a string to JSON is infallible")
 }
 
 struct TraceLogBuilder {
@@ -79,9 +80,9 @@ impl TraceLogBuilder {
         timestamp_us: u64,
     ) {
         self.out.push_str(&format!(
-            "{{\"pid\":1,\"name\":\"{}\",\"cat\":\"{}\",\"ph\":\"{}\",\"ts\":{},\"id\":\"{}\"}},",
-            escape(name),
-            escape(category),
+            "{{\"pid\":1,\"name\":{},\"cat\":{},\"ph\":\"{}\",\"ts\":{},\"id\":\"{}\"}},",
+            json_string(name),
+            json_string(category),
             match event_type {
                 TraceEventType::Begin => "B",
                 TraceEventType::End => "E",
@@ -98,5 +99,37 @@ impl TraceLogBuilder {
 
         self.out.push(']');
         self.out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn span_names_are_valid_json() {
+        let names = [
+            "plain",
+            "it's",
+            "caf\u{e9} \u{1f980}",
+            "\0\u{1}\u{1b}\u{7f}\r\n\t",
+            r#"quote " and backslash \"#,
+        ];
+
+        let mut log_builder = TraceLogBuilder::new();
+        for name in names {
+            log_builder.write_event("1", name, name, TraceEventType::Begin, 0);
+        }
+        let output = log_builder.finalize(1);
+
+        let events: Vec<serde_json::Value> = serde_json::from_str(&output)
+            .unwrap_or_else(|err| panic!("invalid JSON: {err}\n{output}"));
+
+        // The last event marks when the dump was requested.
+        assert_eq!(events.len(), names.len() + 1);
+        for (event, name) in events.iter().zip(names) {
+            assert_eq!(event["name"], name);
+            assert_eq!(event["cat"], name);
+        }
     }
 }
