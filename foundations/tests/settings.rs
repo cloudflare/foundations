@@ -84,6 +84,32 @@ struct RenameAllFields {
 }
 
 #[settings]
+struct QuotedKeys {
+    /// A renamed field whose name has to be quoted.
+    #[serde(rename = "listen:addr")]
+    listen_addr: String,
+    /// A nested struct whose name has to be quoted.
+    #[serde(rename = "true")]
+    enabled: NestedStruct,
+    /// Values with colons
+    values: Vec<String>,
+    /// Map items
+    items: Map<String, NestedStruct>,
+    /// List items
+    list: Vec<QuotedListItem>,
+}
+
+#[settings]
+struct QuotedListItem {
+    /// The first field of a list item.
+    #[serde(rename = "a: b")]
+    first: u32,
+    /// The second field of a list item.
+    #[serde(rename = "8080")]
+    second: u32,
+}
+
+#[settings]
 enum SomeEnum {
     VariantA,
     #[default]
@@ -287,6 +313,36 @@ fn rename_all_doc_comments() {
         RenameAllFields::default(),
         "settings_rename_all_fields.yaml"
     );
+}
+
+#[test]
+fn quoted_key_doc_comments() {
+    let keys = [
+        "plain",
+        "it's",
+        "8080",
+        "10.0.0.1:80",
+        "[::1]:80",
+        "a: b",
+        r#"say "hi": \"#,
+        "'single': quotes",
+        "tab\tand\u{1}control",
+        "caf\u{e9}: \u{1f980}",
+        "",
+    ];
+
+    let s = QuotedKeys {
+        listen_addr: "127.0.0.1:80".into(),
+        enabled: Default::default(),
+        values: vec!["http://localhost:80".into(), r#""a": b"#.into()],
+        items: keys
+            .into_iter()
+            .map(|key| (key.into(), Default::default()))
+            .collect(),
+        list: vec![Default::default(), Default::default()],
+    };
+
+    assert_ser_eq!(s, "settings_quoted_keys.yaml");
 }
 
 #[test]
