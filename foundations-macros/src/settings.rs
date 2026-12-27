@@ -284,24 +284,22 @@ fn add_default_attrs(options: &Options, attrs: &mut Vec<Attribute>) {
     let crate_path = &options.crate_path;
     let serde_path = quote!(#crate_path::reexports_for_macros::serde).to_string();
 
-    // The derive goes in front of the item's first `serde` attribute, because
-    // serde's helper attributes, e.g. `#[serde(rename_all = "...")]`, must
-    // follow the derive that introduces them. The attributes before it stay in
-    // front of the derive, so that attribute macros whose output serde must
-    // see, such as serde_with's `#[serde_as]`, still expand first.
-    let derive_index = attrs
-        .iter()
-        .position(|attr| attr.path().is_ident("serde"))
-        .unwrap_or(attrs.len());
+    // The item's `serde` attributes, e.g. `#[serde(rename_all = "...")]`, go
+    // behind the derive, because helper attributes must follow the derive that
+    // introduces them. All other attributes stay in front of it, so that
+    // attribute macros whose output serde must see, such as serde_with's
+    // `#[serde_as]`, still expand first.
+    let (serde_attrs, other_attrs) = std::mem::take(attrs)
+        .into_iter()
+        .partition(|attr| attr.path().is_ident("serde"));
 
-    attrs.insert(
-        derive_index,
-        parse_quote!(#[derive(
-            Clone,
-            #crate_path::reexports_for_macros::serde::Serialize,
-            #crate_path::reexports_for_macros::serde::Deserialize,
-        )]),
-    );
+    *attrs = other_attrs;
+    attrs.push(parse_quote!(#[derive(
+        Clone,
+        #crate_path::reexports_for_macros::serde::Serialize,
+        #crate_path::reexports_for_macros::serde::Deserialize,
+    )]));
+    attrs.extend(serde_attrs);
 
     if options.impl_debug {
         attrs.push(parse_quote!(#[derive(Debug)]));
@@ -1324,22 +1322,23 @@ mod tests {
 
     /// The serde derive goes before the item's `serde` attributes, which it
     /// introduces, but after its other attributes, so that attribute macros
-    /// such as `#[serde_as]` still expand first.
+    /// such as `#[serde_as]` still expand first. The order in which the item
+    /// lists them does not matter.
     #[test]
     fn serde_derive_position() {
-        let mut attrs: Vec<Attribute> = vec![
-            parse_quote!(#[serde_as]),
-            parse_quote!(#[serde(rename_all = "camelCase")]),
-        ];
+        let serde_as: Attribute = parse_quote!(#[serde_as]);
+        let serde: Attribute = parse_quote!(#[serde(rename_all = "camelCase")]);
 
-        add_default_attrs(&Options::default(), &mut attrs);
+        for mut attrs in [vec![serde_as.clone(), serde.clone()], vec![serde, serde_as]] {
+            add_default_attrs(&Options::default(), &mut attrs);
 
-        let paths = attrs
-            .iter()
-            .map(|attr| attr.path().to_token_stream().to_string())
-            .collect::<Vec<_>>();
+            let paths = attrs
+                .iter()
+                .map(|attr| attr.path().to_token_stream().to_string())
+                .collect::<Vec<_>>();
 
-        assert_eq!(paths[..3], ["serde_as", "derive", "serde"]);
+            assert_eq!(paths[..3], ["serde_as", "derive", "serde"]);
+        }
     }
 
     /// `rename_all` rules produce the same field keys as serde.
