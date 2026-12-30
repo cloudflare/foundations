@@ -346,6 +346,7 @@ tikv-jemallocator = { workspace = true, optional = true, features = [
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tikv-jemalloc-ctl = { workspace = true, optional = true, features = [
+    "stats",
     "use_std",
 ] }
 jemalloc_pprof = { workspace = true, optional = true }

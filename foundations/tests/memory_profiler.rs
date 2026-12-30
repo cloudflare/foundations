@@ -41,3 +41,18 @@ fn enabled_settings_activate_inactive_profiler() {
         "profiler=true active=true sample_interval=17"
     );
 }
+
+#[cfg(not(foundations_jemalloc_disable))]
+#[test]
+fn heap_usage_refreshes_without_initialising_the_profiler() {
+    use foundations::telemetry::{HeapUsage, MemoryProfiler};
+
+    let before = MemoryProfiler::heap_usage().unwrap();
+    let buffer = std::hint::black_box(vec![0u8; 1024 * 1024]);
+    let during: HeapUsage = MemoryProfiler::heap_usage().unwrap();
+    drop(buffer);
+    let after = MemoryProfiler::heap_usage().unwrap();
+
+    assert!(during.allocated > before.allocated);
+    assert!(during.allocated > after.allocated);
+}

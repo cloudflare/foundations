@@ -57,6 +57,17 @@ mod control {
 #[derive(Copy, Clone)]
 struct Seal;
 
+/// Heap usage reported by jemalloc, in bytes.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HeapUsage {
+    /// Bytes currently allocated by the application through jemalloc.
+    pub allocated: usize,
+    /// Estimated resident bytes mapped by jemalloc, including allocator metadata and
+    /// unused dirty pages. This can differ from the process's total resident memory.
+    pub resident: usize,
+}
+
 /// A safe interface for [jemalloc]'s memory profiling functionality.
 ///
 /// [jemalloc]: https://github.com/jemalloc/jemalloc
@@ -153,6 +164,26 @@ impl MemoryProfiler {
     /// [jemalloc_pprof]: https://github.com/polarsignals/rust-jemalloc-pprof
     pub async fn heap_profile_pprof(&self) -> Result<Vec<u8>> {
         request_heap_profile(HeapProfileFormat::Pprof).await
+    }
+
+    /// Refreshes jemalloc's statistics and returns the current heap usage.
+    ///
+    /// This does not require profiling to be enabled or a handle to the telemetry server.
+    /// For the full text report, see [`Self::heap_stats`].
+    ///
+    /// # Examples
+    /// ```
+    /// use foundations::telemetry::MemoryProfiler;
+    ///
+    /// let usage = MemoryProfiler::heap_usage().unwrap();
+    /// println!("Allocated {} bytes, resident {} bytes", usage.allocated, usage.resident);
+    /// ```
+    pub fn heap_usage() -> Result<HeapUsage> {
+        tikv_jemalloc_ctl::epoch::advance()?;
+        Ok(HeapUsage {
+            allocated: tikv_jemalloc_ctl::stats::allocated::read()?,
+            resident: tikv_jemalloc_ctl::stats::resident::read()?,
+        })
     }
 
     /// Returns heap statistics.
@@ -286,6 +317,20 @@ mod tests {
     use crate::security::common_syscall_allow_lists::{ASYNC, SERVICE_BASICS};
     use crate::security::{ViolationAction, allow_list, enable_syscall_sandboxing};
     use crate::telemetry::settings::MemoryProfilerSettings;
+
+    #[test]
+    fn heap_usage_reports_jemalloc_counters() {
+        let usage = MemoryProfiler::heap_usage().unwrap();
+
+        assert_eq!(
+            usage.allocated,
+            tikv_jemalloc_ctl::stats::allocated::read().unwrap()
+        );
+        assert_eq!(
+            usage.resident,
+            tikv_jemalloc_ctl::stats::resident::read().unwrap()
+        );
+    }
 
     #[test]
     fn sample_interval_out_of_bounds() {
