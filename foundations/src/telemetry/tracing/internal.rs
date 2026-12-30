@@ -441,7 +441,7 @@ fn link_new_trace_with_current(
     }
 
     if let Some(new_trace_ref_ctx) = new_trace_ref_span.context() {
-        let new_trace_ref_span_id = format!("{:32x}", new_trace_ref_ctx.state().span_id());
+        let new_trace_ref_span_id = format!("{:016x}", new_trace_ref_ctx.state().span_id());
 
         new_trace_root_span.set_tag(|| Tag::new("fork_of_span_id", new_trace_ref_span_id));
     }
