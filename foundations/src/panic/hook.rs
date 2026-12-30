@@ -103,16 +103,14 @@ mod logging_tests {
     async fn hook_swallows_drain_error() {
         let settings = LoggingSettings::default();
         let root_drain = wrap_root_drain(&settings, FailingDrain);
-        let root_log = LoggerWithKvNestingTracking::new(build_log_with_drain(
+        let root_log = LoggerWithKvNestingTracking::new(
+            build_log_with_drain(settings.verbosity, slog::o!(), Arc::clone(&root_drain)),
             settings.verbosity,
-            slog::o!(),
-            Arc::clone(&root_drain),
-        ));
+        );
 
         LogHarness::override_for_testing(LogHarness {
             root_log: Arc::new(parking_lot::RwLock::new(root_log)),
             root_drain,
-            settings,
             log_scope_stack: new_log_scope_stack(),
         })
         .unwrap();

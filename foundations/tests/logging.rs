@@ -1,9 +1,17 @@
 use foundations::telemetry::TelemetryContext;
 use foundations::telemetry::TestTelemetryContext;
 use foundations::telemetry::log::internal::LoggerWithKvNestingTracking;
-use foundations::telemetry::log::{add_fields, freeze, is_frozen, set_verbosity, unfreeze, warn};
-use foundations::telemetry::settings::{LogVerbosity, LoggingSettings, RateLimitingSettings};
+use foundations::telemetry::log::{
+    add_fields, freeze, is_frozen, set_verbosity, slog_logger, unfreeze, verbosity, warn,
+};
+use foundations::telemetry::settings::{
+    Level, LogVerbosity, LoggingSettings, RateLimitingSettings,
+};
 use foundations_macros::with_test_telemetry;
+use slog::Drain;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 #[with_test_telemetry(test)]
 fn test_rate_limiter(mut ctx: TestTelemetryContext) {
@@ -139,6 +147,86 @@ fn test_frozen_logger_add_fields_panics(_ctx: TestTelemetryContext) {
             }
         }
     }
+}
+
+/// Asserts that `verbosity()` returns `expected`, and that the current logger filters by it.
+#[track_caller]
+fn assert_verbosity(expected: Level) {
+    assert_eq!(Level::from(verbosity()), expected);
+
+    let log = slog_logger();
+    let log = log.read();
+    let most_verbose = [
+        Level::Trace,
+        Level::Debug,
+        Level::Info,
+        Level::Warning,
+        Level::Error,
+        Level::Critical,
+    ]
+    .into_iter()
+    .find(|level| log.is_enabled(*level));
+
+    assert_eq!(most_verbose, Some(expected));
+}
+
+// Verify that verbosity() follows the current logger, not the settings of the first one.
+#[with_test_telemetry(test)]
+fn test_verbosity(mut ctx: TestTelemetryContext) {
+    assert_verbosity(Level::Trace);
+
+    set_verbosity(LogVerbosity::Warning).expect("set_verbosity");
+    add_fields! { "request_id" => "abc123" }
+    assert_verbosity(Level::Warning);
+
+    {
+        let _scope = TelemetryContext::current().with_forked_log().scope();
+        assert_verbosity(Level::Warning);
+
+        set_verbosity(LogVerbosity::Debug).expect("set_verbosity on forked logger");
+        assert_verbosity(Level::Debug);
+    }
+
+    assert_verbosity(Level::Warning);
+
+    ctx.set_logging_settings(LoggingSettings {
+        verbosity: LogVerbosity::Error,
+        ..Default::default()
+    });
+    assert_verbosity(Level::Error);
+}
+
+// The log macros hold a read lock on the logger while they evaluate their arguments. Verify that
+// verbosity() can be one of them, even if another thread is waiting to change the logger.
+#[with_test_telemetry(test)]
+fn test_verbosity_does_not_wait_for_writers(_ctx: TestTelemetryContext) {
+    let log = slog_logger();
+    let read_guard = log.read();
+
+    let telemetry_ctx = TelemetryContext::current();
+    thread::spawn(move || {
+        let _scope = telemetry_ctx.scope();
+        set_verbosity(LogVerbosity::Info).expect("set_verbosity");
+    });
+
+    // New readers are only turned away once the writer is waiting.
+    while log.try_read().is_some() {
+        thread::yield_now();
+    }
+
+    let telemetry_ctx = TelemetryContext::current();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _scope = telemetry_ctx.scope();
+        let _ = tx.send(verbosity());
+    });
+
+    let verbosity = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("verbosity() should not block");
+    assert_eq!(Level::from(verbosity), Level::Trace);
+
+    drop(read_guard);
 }
 
 #[cfg(feature = "tracing-rs-compat")]
