@@ -50,12 +50,12 @@ pub(crate) fn new_log_scope_stack() -> ScopeStack<SharedLog> {
 
 static NOOP_HARNESS: CachePadded<LazyLock<LogHarness>> = CachePadded::new(LazyLock::new(|| {
     let root_drain = Discard.shared();
-    let noop_log = LoggerWithKvNestingTracking::new(Logger::root(Discard, slog::o!()));
+    let noop_log =
+        LoggerWithKvNestingTracking::new(Logger::root(Discard, slog::o!()), Default::default());
 
     LogHarness {
         root_drain,
         root_log: Arc::new(parking_lot::RwLock::new(noop_log)),
-        settings: Default::default(),
         log_scope_stack: new_log_scope_stack(),
     }
 }));
@@ -63,7 +63,6 @@ static NOOP_HARNESS: CachePadded<LazyLock<LogHarness>> = CachePadded::new(LazyLo
 pub(crate) struct LogHarness {
     pub(crate) root_log: SharedLog,
     pub(crate) root_drain: SharedDrain,
-    pub(crate) settings: LoggingSettings,
     pub(crate) log_scope_stack: ScopeStack<SharedLog>,
 }
 
@@ -176,8 +175,8 @@ pub(crate) fn init(
         root_drain,
         root_log: Arc::new(parking_lot::RwLock::new(LoggerWithKvNestingTracking::new(
             root_log,
+            settings.verbosity,
         ))),
-        settings: settings.clone(),
         log_scope_stack: new_log_scope_stack(),
     };
 

@@ -1,5 +1,6 @@
 use super::init::LogHarness;
 use crate::telemetry::scope::Scope;
+use crate::telemetry::settings::LogVerbosity;
 use slog::{Logger, OwnedKV, Record, SendSyncRefUnwindSafeKV};
 use std::fmt::Debug;
 use std::ops::Deref;
@@ -14,6 +15,10 @@ pub struct LoggerWithKvNestingTracking {
     // The logger itself. This is the most important part of this struct. (We implement Deref to
     // let you go straight to this field, in contexts where you need a &Logger)
     pub(crate) inner: Logger,
+
+    // The level that `inner` filters by. You should update this whenever you replace the logger
+    // with one that has a different level.
+    pub(crate) verbosity: LogVerbosity,
 
     // KV nesting level. You should increment this (using the inc_nesting_level() method) every
     // time you replace the logger with a child of itself. You should likewise set this back to
@@ -36,11 +41,12 @@ impl LoggerWithKvNestingTracking {
     pub const FROZEN_LOGGER_ERROR: &'static str = "foundations: attempt to modify a frozen logger \
          (are you modifying the root logger from a spawned task/thread that lacks a forked context?)";
 
-    /// Create a new LoggerWithKvNestingTracking based on a fresh logger. The KV nesting level is
-    /// initialized to zero and the logger starts unfrozen.
-    pub(crate) fn new(logger: Logger) -> Self {
+    /// Create a new LoggerWithKvNestingTracking based on a fresh logger that filters by
+    /// `verbosity`. The KV nesting level is initialized to zero and the logger starts unfrozen.
+    pub(crate) fn new(logger: Logger, verbosity: LogVerbosity) -> Self {
         Self {
             inner: logger,
+            verbosity,
             nesting_level: 0,
             frozen: false,
         }

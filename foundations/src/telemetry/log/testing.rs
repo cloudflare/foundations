@@ -89,12 +89,11 @@ where
     let drain = wrap_root_drain(settings, drain);
 
     let logger = build_log_with_drain(settings.verbosity, slog::o!(), Arc::clone(&drain));
-    let log = LoggerWithKvNestingTracking::new(logger);
+    let log = LoggerWithKvNestingTracking::new(logger, settings.verbosity);
 
     let _ = LogHarness::override_for_testing(LogHarness {
         root_log: Arc::new(ParkingRwLock::new(log.clone())),
         root_drain: drain,
-        settings: settings.clone(),
         log_scope_stack: new_log_scope_stack(),
     });
 

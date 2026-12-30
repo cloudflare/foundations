@@ -62,14 +62,16 @@ pub fn set_verbosity(verbosity: LogVerbosity) -> Result<()> {
 
     let kv = OwnedKV(current_log_lock.list().clone());
     current_log_lock.inner = build_log_with_drain(verbosity, kv, Arc::clone(&harness.root_drain));
+    current_log_lock.verbosity = verbosity;
 
     Ok(())
 }
 
 /// Gets the current log's verbosity.
 pub fn verbosity() -> LogVerbosity {
-    let harness = LogHarness::get();
-    harness.settings.verbosity
+    // The log macros hold a read lock while they evaluate their arguments, so a plain `read()`
+    // could deadlock with a waiting writer when this function is called in an argument.
+    current_log().read_recursive().verbosity
 }
 
 /// Returns current log as a raw [slog] crate's `Logger` used by Foundations internally.
