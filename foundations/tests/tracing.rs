@@ -1,8 +1,8 @@
-use foundations::telemetry::TestTelemetryContext;
 use foundations::telemetry::settings::{
     ActiveSamplingSettings, RateLimitingSettings, SamplingStrategy, TracingSettings,
 };
-use foundations::telemetry::tracing;
+use foundations::telemetry::tracing::{self, TagValue, TestTraceOptions};
+use foundations::telemetry::{TelemetryContext, TestTelemetryContext};
 use foundations_macros::with_test_telemetry;
 
 fn make_test_trace(idx: usize) {
@@ -91,4 +91,42 @@ fn test_span_accessors(mut ctx: TestTelemetryContext) {
     let _unsampled_scope = tracing::start_trace("my unsampled span", Default::default());
     assert!(!tracing::span_is_sampled());
     assert_eq!(tracing::trace_id(), None);
+}
+
+#[with_test_telemetry(test)]
+fn test_fork_of_span_id_format(ctx: TestTelemetryContext) {
+    // Span IDs are random, so fork often enough to get some with leading zeros.
+    const FORKS: usize = 256;
+
+    {
+        let _root = tracing::span("root");
+
+        for _ in 0..FORKS {
+            let _scope = TelemetryContext::current()
+                .with_forked_trace("fork")
+                .scope();
+        }
+    }
+
+    let traces = ctx.traces(TestTraceOptions {
+        include_tags: true,
+        ..Default::default()
+    });
+    let span_ids: Vec<_> = traces
+        .iter()
+        .flat_map(|trace| &trace.0.tags)
+        .filter(|(name, _)| name == "fork_of_span_id")
+        .map(|(_, value)| match value {
+            TagValue::String(id) => id.as_ref(),
+            value => panic!("unexpected tag value: {value:?}"),
+        })
+        .collect();
+
+    assert_eq!(span_ids.len(), FORKS);
+    for span_id in span_ids {
+        assert!(
+            span_id.len() == 16 && span_id.chars().all(|c| c.is_ascii_hexdigit()),
+            "invalid span ID: {span_id:?}"
+        );
+    }
 }
