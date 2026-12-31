@@ -122,6 +122,7 @@ telemetry-server = [
     "dep:serde",
     "dep:tokio",
     "tokio/net",
+    "tokio/time",
     "dep:futures-util",
     "dep:matchit",
 ]

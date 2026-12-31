@@ -8,16 +8,18 @@ use futures_util::{pin_mut, ready};
 use hyper_util::rt::TokioIo;
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::convert::Infallible;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
+use tokio::time::{Sleep, sleep};
 
 mod router;
 
@@ -25,6 +27,9 @@ mod router;
 mod pprof_symbol;
 
 use router::Router;
+
+/// How long to wait before accepting connections again after a failure.
+const ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
 
 enum TelemetryStream {
     Tcp(TcpStream),
@@ -97,20 +102,6 @@ impl TelemetryListener {
         }
     }
 
-    pub(crate) async fn accept(&self) -> std::io::Result<TelemetryStream> {
-        match self {
-            TelemetryListener::Tcp(listener) => listener
-                .accept()
-                .await
-                .map(|(conn, _)| TelemetryStream::Tcp(conn)),
-            #[cfg(unix)]
-            TelemetryListener::Unix(listener) => listener
-                .accept()
-                .await
-                .map(|(conn, _)| TelemetryStream::Unix(conn)),
-        }
-    }
-
     pub(crate) fn poll_accept(
         &mut self,
         cx: &mut std::task::Context<'_>,
@@ -138,6 +129,7 @@ pub use router::{
 pub(super) struct TelemetryServerFuture {
     listener: TelemetryListener,
     router: Router,
+    accept_backoff: Option<Pin<Box<Sleep>>>,
 }
 
 impl TelemetryServerFuture {
@@ -179,16 +171,46 @@ impl TelemetryServerFuture {
             }
         };
 
-        Ok(Some(TelemetryServerFuture { listener, router }))
+        Ok(Some(TelemetryServerFuture {
+            listener,
+            router,
+            accept_backoff: None,
+        }))
     }
 
     pub(super) fn local_addr(&self) -> BootstrapResult<ListenAddr> {
         self.listener.local_addr()
     }
 
+    /// Accepts the next connection, logging any errors on the way.
+    ///
+    /// When the process is out of file descriptors, a pending connection stays in the queue and
+    /// `accept` fails right away every time. We have to wait before the next attempt then, or we
+    /// would use up a CPU core and flood the log until descriptors are available again. Hyper 0.14
+    /// and `axum::serve` do the same.
+    fn poll_accept(&mut self, cx: &mut Context<'_>) -> Poll<TelemetryStream> {
+        loop {
+            if let Some(backoff) = &mut self.accept_backoff {
+                ready!(backoff.as_mut().poll(cx));
+                self.accept_backoff = None;
+            }
+
+            match ready!(self.listener.poll_accept(cx)) {
+                Ok(conn) => return Poll::Ready(conn),
+                Err(e) => {
+                    log::warn!("failed to accept connection"; "error" => &e);
+
+                    if !is_connection_error(&e) {
+                        self.accept_backoff = Some(Box::pin(sleep(ACCEPT_BACKOFF)));
+                    }
+                }
+            }
+        }
+    }
+
     // Adapted from Hyper 0.14 Server stuff and axum::serve::serve.
     pub(super) async fn with_graceful_shutdown(
-        self,
+        mut self,
         shutdown_signal: impl Future<Output = ()> + Send + Sync + 'static,
     ) {
         let (signal_tx, signal_rx) = watch::channel(());
@@ -196,17 +218,10 @@ impl TelemetryServerFuture {
         pin_mut!(shutdown_signal);
 
         let (close_tx, close_rx) = watch::channel(());
-        let listener = self.listener;
 
         loop {
             let socket = tokio::select! {
-                conn = listener.accept() => match conn {
-                    Ok(conn) => TokioIo::new(conn),
-                    Err(e) => {
-                        log::warn!("failed to accept connection"; "error" => e);
-                        continue;
-                    }
-                },
+                conn = poll_fn(|cx| self.poll_accept(cx)) => TokioIo::new(conn),
                 _ = &mut shutdown_signal => { break },
             };
 
@@ -236,7 +251,7 @@ impl TelemetryServerFuture {
         }
 
         // Signal shutdown to connection tasks and close listener socket
-        drop(listener);
+        drop(self.listener);
         drop(signal_rx);
         drop(close_rx);
 
@@ -252,13 +267,7 @@ impl Future for TelemetryServerFuture {
         let this = &mut *self;
 
         loop {
-            let socket = match ready!(this.listener.poll_accept(cx)) {
-                Ok(conn) => TokioIo::new(conn),
-                Err(e) => {
-                    log::warn!("failed to accept connection"; "error" => e);
-                    continue;
-                }
-            };
+            let socket = TokioIo::new(ready!(this.poll_accept(cx)));
 
             let router = this.router.clone();
 
@@ -270,6 +279,16 @@ impl Future for TelemetryServerFuture {
             );
         }
     }
+}
+
+/// Returns `true` for errors of a single connection, after which `accept` can be retried at once.
+fn is_connection_error(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+
+    matches!(
+        e.kind(),
+        ConnectionRefused | ConnectionAborted | ConnectionReset
+    )
 }
 
 fn bind_socket(addr: SocketAddr) -> BootstrapResult<Socket> {
