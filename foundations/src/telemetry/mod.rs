@@ -155,7 +155,7 @@ use self::log::internal::LogScope;
 pub use self::testing::TestTelemetryContext;
 
 #[cfg(all(target_os = "linux", feature = "memory-profiling"))]
-pub use self::memory_profiler::MemoryProfiler;
+pub use self::memory_profiler::{HeapUsage, MemoryProfiler};
 
 #[cfg(feature = "telemetry-server")]
 pub use self::server::{
