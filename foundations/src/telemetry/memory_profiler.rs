@@ -58,7 +58,7 @@ mod control {
 struct Seal;
 
 /// Heap usage reported by jemalloc, in bytes.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct HeapUsage {
     /// Bytes currently allocated by the application through jemalloc.
