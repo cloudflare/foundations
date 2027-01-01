@@ -62,10 +62,11 @@ use internal::{ErasedInfoMetric, Registries};
 #[cfg(feature = "foundations-metrics-backend")]
 mod backend {
     pub use foundations_metrics::{
-        Counter, Family, Gauge, GaugeGuard, Histogram, HistogramBuilder, HistogramTimer,
-        InfoMetric, LowCardinalityFamily, LowCardinalityLabel, MetricConstructor, NativeHistogram,
-        NativeHistogramBuilder, NativeTimeHistogram, RangeGauge, ThreadLocalCounter,
-        ThreadLocalHistogram, TimeHistogram, WithExemplar,
+        Counter, Equivalent, Family, Gauge, GaugeGuard, Histogram, HistogramBuilder,
+        HistogramTimer, InfoMetric, LowCardinalityFamily, LowCardinalityLabel, MetricConstructor,
+        NativeHistogram, NativeHistogramBuilder, NativeTimeHistogram, RangeGauge, ReadMostlyFamily,
+        ReadMostlyFamilyGuard, ThreadLocalCounter, ThreadLocalHistogram, TimeHistogram,
+        WithExemplar,
     };
 
     // Everything needed to define, register, and label a custom metric. The
