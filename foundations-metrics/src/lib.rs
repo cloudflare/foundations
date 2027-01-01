@@ -38,7 +38,8 @@ pub use metrics::{
     Counter, CounterAtomic, Family, FamilyMetricGuard, Gauge, GaugeAtomic, GaugeGuard, Histogram,
     HistogramBuilder, HistogramSnapshot, HistogramTimer, LowCardinalityFamily, LowCardinalityLabel,
     MetricConstructor, NativeHistogram, NativeHistogramBuilder, NativeTimeHistogram, RangeGauge,
-    ThreadLocalCounter, ThreadLocalHistogram, TimeHistogram, WithExemplar,
+    ShardedHistogram, ShardedHistogramBuilder, ThreadLocalCounter, ThreadLocalHistogram,
+    TimeHistogram, WithExemplar,
 };
 pub use registered::NamedMetric;
 pub use validation::{NAME_REQUIREMENT, is_valid_name};

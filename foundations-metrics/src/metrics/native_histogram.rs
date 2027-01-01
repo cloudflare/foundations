@@ -14,7 +14,9 @@ use crate::diagnostics::report_collect_error;
 use crate::{MetricFamily, value::EncodeMetricValue};
 
 use super::MetricConstructor;
-use super::exemplar::{Exemplar, ExemplarStorage, StoredExemplar, WithExemplar, finish_exemplar};
+use super::exemplar::{
+    Exemplar, StoredExemplar, WithExemplar, finish_exemplar, system_time_to_timestamp,
+};
 use super::histogram::{HistogramTimer, ObserveNanos, seconds};
 
 /// A native (exponential-bucket) histogram.
@@ -97,23 +99,37 @@ impl NativeHistogram {
 }
 
 impl<S> WithExemplar<NativeHistogram, S> {
-    /// Records `value` and retains it as the latest exemplar.
+    /// Records `value` and retains it as the latest exemplar, stamped with the
+    /// current wall-clock time.
+    ///
+    /// Native histogram exemplars require a timestamp, so unrepresentable
+    /// wall-clock times still record the observation and leave any existing
+    /// exemplar unchanged.
     pub fn observe_with_exemplar(&self, label_set: S, value: f64) {
         let mut exemplar = Exemplar::new(label_set, value, None);
         let mut exemplars = self.exemplars.lock();
         self.inner.observe(value);
-        exemplar.timestamp = Some(SystemTime::now().into());
-        let exemplar = StoredExemplar::F64(exemplar);
-
-        match &mut *exemplars {
-            ExemplarStorage::Empty => {
-                *exemplars = ExemplarStorage::Single(Some(exemplar));
-            }
-            ExemplarStorage::Single(stored) => *stored = Some(exemplar),
-            ExemplarStorage::PerBucket(_) => {
-                unreachable!("native histogram uses single exemplar storage")
-            }
+        if let Some(timestamp) = system_time_to_timestamp(SystemTime::now()) {
+            exemplar.timestamp = Some(timestamp);
+            exemplars.record_single(StoredExemplar::F64(exemplar), "native histogram");
         }
+    }
+
+    /// Records `value` and retains it as the latest exemplar with the given
+    /// timestamp.
+    ///
+    /// Native histogram exemplars require a timestamp, so unrepresentable
+    /// timestamps (before `UNIX_EPOCH` or outside protobuf's `Timestamp` range)
+    /// still record the observation and leave any existing exemplar unchanged.
+    pub fn observe_with_exemplar_at(&self, label_set: S, value: f64, timestamp: SystemTime) {
+        let Some(timestamp) = system_time_to_timestamp(timestamp) else {
+            self.inner.observe(value);
+            return;
+        };
+        let exemplar = Exemplar::new(label_set, value, Some(timestamp));
+        let mut exemplars = self.exemplars.lock();
+        self.inner.observe(value);
+        exemplars.record_single(StoredExemplar::F64(exemplar), "native histogram");
     }
 }
 
@@ -413,13 +429,7 @@ where
 {
     fn encode_metric_value(&self) -> Vec<MetricFamily> {
         let exemplars = self.exemplars.lock();
-        let exemplar = match &*exemplars {
-            ExemplarStorage::Empty => None,
-            ExemplarStorage::Single(exemplar) => exemplar.clone(),
-            ExemplarStorage::PerBucket(_) => {
-                unreachable!("native histogram uses single exemplar storage")
-            }
-        };
+        let exemplar = exemplars.clone_single("native histogram");
         let families = self.inner.try_encode_metric_value();
         drop(exemplars);
 
@@ -943,5 +953,61 @@ mod tests {
         assert_eq!(encoded.zero_count, Some(1));
         assert!(encoded.zero_threshold.expect("zero threshold") > 0.0);
         assert_eq!(encoded.positive_delta.len(), 1);
+    }
+
+    #[test]
+    fn observe_with_exemplar_at_sets_explicit_timestamp_and_handles_pre_epoch() {
+        use std::time::UNIX_EPOCH;
+
+        #[derive(Clone, serde::Serialize)]
+        struct TraceLabels {
+            trace_id: &'static str,
+        }
+
+        let histogram =
+            WithExemplar::<NativeHistogram, TraceLabels>::new(NativeHistogram::new(1.1));
+        histogram.observe_with_exemplar_at(
+            TraceLabels { trace_id: "at" },
+            0.25,
+            UNIX_EPOCH + Duration::new(1_700_000_010, 777),
+        );
+        histogram.observe_with_exemplar_at(
+            TraceLabels { trace_id: "pre" },
+            0.5,
+            UNIX_EPOCH - Duration::from_secs(1),
+        );
+
+        let families = NamedMetric::new(
+            "native_exemplar_at",
+            "Native histogram with explicit exemplar timestamp",
+            histogram,
+        )
+        .encode();
+        let payload = encode_to_protobuf(&families);
+        let mut payload = payload.as_slice();
+        let decoded = MetricFamily::decode_length_delimited(&mut payload)
+            .expect("native histogram protobuf should decode");
+        assert!(payload.is_empty());
+
+        let decoded = decoded.metric[0]
+            .histogram
+            .as_ref()
+            .expect("decoded histogram is present");
+        assert_eq!(decoded.sample_count, Some(2));
+        assert_eq!(decoded.exemplars.len(), 1);
+        let ts = decoded.exemplars[0].timestamp.expect("exemplar timestamp");
+        assert_eq!((ts.seconds, ts.nanos), (1_700_000_010, 777));
+        assert_eq!(decoded.exemplars[0].value, Some(0.25));
+
+        let fresh = WithExemplar::<NativeHistogram, TraceLabels>::new(NativeHistogram::new(1.1));
+        fresh.observe_with_exemplar_at(
+            TraceLabels { trace_id: "pre" },
+            0.5,
+            UNIX_EPOCH - Duration::from_secs(1),
+        );
+        let fresh_families = fresh.encode_metric_value();
+        let fresh_hist = fresh_families[0].metric[0].histogram.as_ref().unwrap();
+        assert_eq!(fresh_hist.sample_count, Some(1));
+        assert!(fresh_hist.exemplars.is_empty());
     }
 }

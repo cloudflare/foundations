@@ -4,10 +4,47 @@ use syn::{Error, Expr, ExprLit, ExprStruct, Lit, Member, Result, UnOp};
 /// Validates that histogram bucket values are strictly increasing.
 /// Returns an error if the buckets are not valid.
 pub(crate) fn validate_histogram_buckets(expr: &ExprStruct) -> Result<()> {
-    let buckets = find_field(expr, "buckets")
-        .ok_or_else(|| Error::new_spanned(expr, "histogram builder must have a 'buckets' field"))?;
+    let Some(buckets) = find_field(expr, "buckets") else {
+        if expr.rest.is_some() {
+            return Ok(());
+        }
+        return Err(Error::new_spanned(
+            expr,
+            "histogram builder must have a 'buckets' field",
+        ));
+    };
 
     validate_bucket_array(buckets)
+}
+
+/// Validates a `ShardedHistogramBuilder` struct literal: strictly increasing
+/// literal `buckets` and non-zero literal `max_shards`.
+pub(crate) fn validate_sharded_histogram_builder(expr: &ExprStruct) -> Result<()> {
+    validate_histogram_buckets(expr)?;
+
+    let Some(max_shards) = find_field(expr, "max_shards") else {
+        if expr.rest.is_some() {
+            return Ok(());
+        }
+        return Err(Error::new_spanned(
+            expr,
+            "sharded histogram builder must have a 'max_shards' field",
+        ));
+    };
+
+    if let Expr::Lit(ExprLit {
+        lit: Lit::Int(literal),
+        ..
+    }) = max_shards
+        && literal.base10_parse::<usize>().ok() == Some(0)
+    {
+        return Err(Error::new_spanned(
+            max_shards,
+            "sharded histogram 'max_shards' must be greater than 0",
+        ));
+    }
+
+    Ok(())
 }
 
 /// Validates literal classic buckets configured on a native histogram.

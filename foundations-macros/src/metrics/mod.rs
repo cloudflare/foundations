@@ -423,6 +423,8 @@ fn validate_histogram_ctor(ctor: &ExprStruct) -> syn::Result<()> {
 
     if name == "HistogramBuilder" {
         validation::validate_histogram_buckets(ctor)
+    } else if name == "ShardedHistogramBuilder" {
+        validation::validate_sharded_histogram_builder(ctor)
     } else if name == "NativeHistogramBuilder" {
         validation::validate_native_histogram_buckets(ctor)
     } else {
@@ -1522,5 +1524,70 @@ mod tests {
         };
 
         assert!(validate_histogram_ctor(&expr).is_err());
+    }
+
+    #[test]
+    fn test_sharded_histogram_builder_validation() {
+        let valid: ExprStruct = parse_quote! {
+            ShardedHistogramBuilder {
+                buckets: &[0.1, 0.5, 1.0],
+                max_shards: 32,
+            }
+        };
+        assert!(validate_histogram_ctor(&valid).is_ok());
+
+        let invalid_buckets: ExprStruct = parse_quote! {
+            ShardedHistogramBuilder {
+                buckets: &[0.5, 0.5],
+                max_shards: 32,
+            }
+        };
+        assert!(validate_histogram_ctor(&invalid_buckets).is_err());
+
+        let struct_update: ExprStruct = parse_quote! {
+            ShardedHistogramBuilder {
+                max_shards: 32,
+                ..ShardedHistogramBuilder::new(&[0.1, 1.0])
+            }
+        };
+        assert!(validate_histogram_ctor(&struct_update).is_ok());
+
+        let missing_buckets: ExprStruct = parse_quote! {
+            ShardedHistogramBuilder {
+                max_shards: 32,
+            }
+        };
+        assert!(validate_histogram_ctor(&missing_buckets).is_err());
+
+        let zero_shards: ExprStruct = parse_quote! {
+            ShardedHistogramBuilder {
+                buckets: &[0.1, 1.0],
+                max_shards: 0,
+            }
+        };
+        assert!(validate_histogram_ctor(&zero_shards).is_err());
+
+        let zero_shards_update: ExprStruct = parse_quote! {
+            ShardedHistogramBuilder {
+                max_shards: 0usize,
+                ..ShardedHistogramBuilder::new(&[0.1, 1.0])
+            }
+        };
+        assert!(validate_histogram_ctor(&zero_shards_update).is_err());
+
+        let variable_shards: ExprStruct = parse_quote! {
+            ShardedHistogramBuilder {
+                buckets: &[0.1, 1.0],
+                max_shards: MY_SHARDS,
+            }
+        };
+        assert!(validate_histogram_ctor(&variable_shards).is_ok());
+
+        let missing_max_shards: ExprStruct = parse_quote! {
+            ShardedHistogramBuilder {
+                buckets: &[0.1, 1.0],
+            }
+        };
+        assert!(validate_histogram_ctor(&missing_max_shards).is_err());
     }
 }
