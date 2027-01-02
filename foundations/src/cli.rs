@@ -11,6 +11,8 @@ pub use clap::{Arg, ArgAction, ArgMatches};
 
 const GENERATE_CONFIG_OPT_ID: &str = "generate";
 const USE_CONFIG_OPT_ID: &str = "config";
+#[cfg(feature = "settings-env")]
+const USE_ENV_OPT_ID: &str = "env";
 
 /// A command line interface (CLI) helper that takes care of the command line arguments parsing
 /// basics.
@@ -22,6 +24,9 @@ const USE_CONFIG_OPT_ID: &str = "config";
 /// By default the following command line options are added:
 ///
 /// - `-c`, `--config` - specifies an existing configuration file for the service.
+/// - `-e`, `--env` - specifies the prefix of the environment variables to read the service
+///   configuration from, see [`from_env`]. Can't be used together with `--config`. Requires the
+///   `settings-env` feature.
 /// - `-g`, `--generate` - generates a new default configuration file for the service.
 /// - `-h`, `--help` - prints CLI help information and exits.
 /// - `-v`, `--version` - prints the service version and exits.
@@ -29,6 +34,7 @@ const USE_CONFIG_OPT_ID: &str = "config";
 /// Additional arguments can be added via `custom_args` argument of the [`Cli::new`] function.
 ///
 /// [`Settings`]: crate::settings::Settings
+/// [`from_env`]: https://docs.rs/foundations/latest/foundations/settings/fn.from_env.html
 pub struct Cli<S: Settings> {
     /// Parsed service settings.
     pub settings: S,
@@ -84,6 +90,23 @@ impl<S: Settings> Cli<S> {
                     .help("Generates a new default config for the service"),
             );
 
+        #[cfg(feature = "settings-env")]
+        {
+            cmd = cmd
+                .mut_arg(USE_CONFIG_OPT_ID, |arg| {
+                    arg.required_unless_present_any([GENERATE_CONFIG_OPT_ID, USE_ENV_OPT_ID])
+                })
+                .arg(
+                    Arg::new(USE_ENV_OPT_ID)
+                        .action(ArgAction::Set)
+                        .long("env")
+                        .short('e')
+                        .value_name("PREFIX")
+                        .conflicts_with(USE_CONFIG_OPT_ID)
+                        .help("Reads the config from environment variables with the prefix"),
+                );
+        }
+
         for arg in custom_args {
             cmd = cmd.arg(arg);
         }
@@ -127,6 +150,11 @@ fn get_settings<S: Settings>(arg_matches: &ArgMatches) -> BootstrapResult<S> {
 
     if let Some(paths) = arg_matches.get_many::<String>(USE_CONFIG_OPT_ID) {
         return crate::settings::from_files(paths.map(|p| p.as_str())).map_err(|e| anyhow!(e));
+    }
+
+    #[cfg(feature = "settings-env")]
+    if let Some(prefix) = arg_matches.get_one::<String>(USE_ENV_OPT_ID) {
+        return crate::settings::from_env(prefix);
     }
 
     unreachable!("clap should require config options to be present")
