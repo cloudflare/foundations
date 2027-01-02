@@ -93,6 +93,10 @@ settings = [
 # is more strict with regards to YAML spec compliance.
 serde-saphyr = ["dep:serde-saphyr"]
 
+# Enables parsing settings from environment variables, and the `-e` command line option if `cli`
+# is enabled.
+settings-env = ["settings"]
+
 # Whether settings structs annotated with `#[settings]` will, by default, error on unknown fields.
 settings_deny_unknown_fields_by_default = ["foundations-macros?/settings_deny_unknown_fields_by_default"]
 

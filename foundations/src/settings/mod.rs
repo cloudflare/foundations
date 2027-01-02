@@ -143,6 +143,8 @@
 mod basic_impls;
 
 pub mod collections;
+#[cfg(feature = "settings-env")]
+mod env;
 pub mod external;
 pub mod net;
 pub mod secret;
@@ -370,6 +372,9 @@ use std::path::Path;
 ///
 /// [`Settings`]: crate::settings::Settings
 pub use foundations_macros::settings;
+
+#[cfg(feature = "settings-env")]
+pub use self::env::from_env;
 
 /// A trait for a YAML-serializable settings with documentation.
 ///

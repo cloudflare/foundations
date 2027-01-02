@@ -28,6 +28,8 @@
 //! - **server-client-common-default**: A subset of features that can be used both on server and client sides.
 //!   Useful for libraries that can be used either way.
 //! - **settings**: Enables serializable documented settings functionality.
+//! - **settings-env**: Enables parsing settings from environment variables. If **cli** is enabled,
+//!   also adds the `-e` command line option. Not enabled by default.
 //! - **settings_deny_unknown_fields_by_default**: Whether settings structs annotated with the [`settings`] attribute macro will, by default, error on unknown fields.
 //! - **telemetry**: Enables all the telemetry-related features (**metrics**, **logging**, **tracing**, **telemetry-server**).
 //! - **telemetry-otlp-grpc**: Enables [OpenTelemetry] reporting via [gRPC].
